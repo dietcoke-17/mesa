@@ -14,9 +14,9 @@ environmental conditions.
 
 from __future__ import annotations
 
-from functools import cache
 from random import Random
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, ClassVar
+from weakref import WeakSet
 
 import numpy as np
 
@@ -38,7 +38,11 @@ class Cell:
     """The cell represents a position in a discrete space.
 
     Attributes:
-        coordinate (Coordinate) : the logical position(or index) of the cell in the discrete space
+        coordinate (Coordinate) : the logical position (or index) of the cell in the discrete space. It says
+            which cell this is, and ``space[cell.coordinate]`` is the cell.
+        layer_index (tuple[int, ...] | int): where the values of the cell are in a property layer, so
+            ``space.heat[cell.layer_index]``. The space sets it, and a cell that isn't in a space doesn't
+            have it.
         position (np.ndarray | None): the physical position of the cell in the discrete space
         agents (List[Agent]): the agents occupying the cell
         capacity (int): the maximum number of agents that can simultaneously occupy the cell
@@ -47,15 +51,27 @@ class Cell:
     """
 
     __slots__ = [
+        "__weakref__",
         "_agents",
         "_empty",
+        "_neighborhood_cache",
+        "_neighborhood_radius1",
         "_position",  # physical position
         "capacity",
         "connections",
         "coordinate",  # Logical index
-        "properties",
+        "layer_index",  # Set by the space, see DiscreteSpace._register_cell
         "random",
     ]
+
+    # The cells of the space by coordinate. Only set on the class that a restored
+    # space makes for its cells, see DiscreteSpace.__setstate__.
+    _restored_cells: ClassVar[dict[Any, Cell] | None] = None
+
+    # The cells with cached neighborhoods. Each space has its own set, on the class
+    # it makes for its cells, so models in different threads don't share one. The
+    # references are weak, so the set doesn't keep the cells or their model alive.
+    _cells_with_cache: ClassVar[WeakSet[Cell]] = WeakSet()
 
     @property
     def empty(self) -> bool:  # noqa: D102
@@ -65,34 +81,16 @@ class Cell:
     def empty(self, value: bool) -> None:
         self._empty = value
 
-    # How a grid maps cell coordinates to positions. Grid sets these on the cell
-    # class it creates, so cells need no reference to their space.
-    _mesa_scale = None
-    _mesa_offset = None
-
     @property
     def position(self) -> np.ndarray:
         """Get the physical position of the cell.
-
-        For grid cells this is the center of the cell.
 
         Returns:
             np.ndarray: Physical position of the cell
         """
         if self._position is not None:
             return self._position
-        position = np.asarray(self.coordinate, dtype=float)
-        scale = self._mesa_scale
-        if scale is not None:
-            # Grid cell: computed on first use, so cellular automata never pay for it
-            position = (position + 0.5) * scale + self._mesa_offset
-            position.flags.writeable = False
-            self._position = position
-        return position
-
-    @position.setter
-    def position(self, value: np.ndarray | None) -> None:
-        self._position = value
+        return np.asarray(self.coordinate, dtype=float)
 
     def __init__(
         self,
@@ -112,6 +110,10 @@ class Cell:
         """
         super().__init__()
         self.coordinate = coordinate  # Logical index
+        if position is not None:
+            # Copied, so the caller's array stays writeable and can't move the cell
+            position = np.array(position, dtype=float)
+            position.flags.writeable = False
         self._position = position  # Physical position
         self.connections: dict[Coordinate, Cell] = {}
         self._agents: list[
@@ -119,23 +121,21 @@ class Cell:
         ] = []  # TODO:: change to AgentSet or weakrefs? (neither is very performant, )
         self._empty: bool = True  # a freshly created cell holds no agents
         self.capacity: int | None = capacity
-        self.properties: dict[
-            Coordinate, object
-        ] = {}  # fixme still used by voronoi mesh
         self.random = random
+        self._neighborhood_cache: dict[tuple[int, bool], CellCollection[Cell]] = {}
+        self._neighborhood_radius1: CellCollection[Cell] | None = None
 
-    def connect(self, other: Cell, key: Coordinate | None = None) -> None:
+    def connect(self, other: Cell) -> None:
         """Connects this cell to another cell.
+
+        Connections are keyed by the coordinate of the other cell.
 
         Args:
             other (Cell): other cell to connect to
-            key (Tuple[int, ...]): key for the connection. Should resemble a relative coordinate
 
         """
-        if key is None:
-            key = other.coordinate
         self._clear_cache()
-        self.connections[key] = other
+        self.connections[other.coordinate] = other
 
     def disconnect(self, other: Cell) -> None:
         """Disconnects this cell from another cell.
@@ -144,13 +144,10 @@ class Cell:
             other (Cell): other cell to remove from connections
 
         """
-        keys_to_remove = [k for k, v in self.connections.items() if v == other]
-
-        if not keys_to_remove:
+        if self.connections.get(other.coordinate) is not other:
             raise ConnectionMissingException(self, other)
 
-        for key in keys_to_remove:
-            del self.connections[key]
+        del self.connections[other.coordinate]
         self._clear_cache()
 
     def add_agent(self, agent: CellAgent) -> None:
@@ -164,7 +161,9 @@ class Cell:
             raise CellFullException(self.coordinate)
 
         self._agents.append(agent)
-        self.empty = False
+        # Only a change between empty and occupied updates the empty layer
+        if len(self._agents) == 1:
+            self.empty = False
 
     def remove_agent(self, agent: CellAgent) -> None:
         """Removes an agent from the cell.
@@ -178,12 +177,13 @@ class Cell:
         except ValueError as e:
             raise AgentMissingException(agent, self.coordinate) from e
 
-        self.empty = self.is_empty
+        if not self._agents:
+            self.empty = True
 
     @property
     def is_empty(self) -> bool:
         """Returns a bool of the contents of a cell."""
-        return len(self._agents) == 0
+        return not self._agents
 
     @property
     def is_full(self) -> bool:
@@ -204,13 +204,25 @@ class Cell:
     def neighborhood(self) -> CellCollection[Cell]:
         """Returns the direct neighborhood of the cell.
 
-        This is equivalent to cell.get_neighborhood(radius=1)
-
+        This is equivalent to cell.get_neighborhood(radius=1).
         """
-        return self.get_neighborhood()
+        neighborhood = self._neighborhood_radius1
+        if neighborhood is None:
+            neighborhood = self._create_neighborhood(1, False)
+            self._neighborhood_radius1 = neighborhood
+            self._cells_with_cache.add(self)
 
-    # FIXME: Revisit caching strategy on methods
-    @cache  # noqa: B019
+        return neighborhood
+
+    def _create_neighborhood(
+        self, radius: int, include_center: bool
+    ) -> CellCollection[Cell]:
+        """Create a CellCollection for the requested neighborhood."""
+        return CellCollection[Cell](
+            self._neighborhood(radius=radius, include_center=include_center),
+            random=self.random,
+        )
+
     def get_neighborhood(
         self, radius: int = 1, include_center: bool = False
     ) -> CellCollection[Cell]:
@@ -225,12 +237,18 @@ class Cell:
 
         Returns:
             a CellCollection of all neighboring cells
-
         """
-        return CellCollection[Cell](
-            self._neighborhood(radius=radius, include_center=include_center),
-            random=self.random,
-        )
+        if radius == 1 and not include_center:
+            return self.neighborhood
+
+        cache_key = (radius, include_center)
+        try:
+            return self._neighborhood_cache[cache_key]
+        except KeyError:
+            neighborhood = self._create_neighborhood(radius, include_center)
+            self._neighborhood_cache[cache_key] = neighborhood
+            self._cells_with_cache.add(self)
+            return neighborhood
 
     def _neighborhood(
         self, radius: int = 1, include_center: bool = False
@@ -254,35 +272,30 @@ class Cell:
                 neighborhood.pop(self, None)
             return neighborhood
 
-        # Use iterative BFS for radius > 1 to avoid RecursionError
-        visited: set[Cell] = {self}
-        current_layer: list[Cell] = list(self.connections.values())
-        neighborhood: dict[Cell, list[Agent]] = {}
+        # Track discovered neighbors in the neighborhood dictionary.
+        # Keep only the center in a separate set to preserve equality semantics.
+        center = {self}
+        neighborhood = {}
+        current_layer = list(self.connections.values())
 
-        # Add immediate neighbors (radius=1)
         for neighbor in current_layer:
-            if neighbor not in visited:
-                visited.add(neighbor)
+            if neighbor not in neighborhood and neighbor not in center:
                 neighborhood[neighbor] = neighbor._agents
 
-        # Expand outward for remaining radius levels
         for _ in range(radius - 1):
-            next_layer: list[Cell] = []
+            next_layer = []
             for cell in current_layer:
                 for neighbor in cell.connections.values():
-                    if neighbor not in visited:
-                        visited.add(neighbor)
-                        next_layer.append(neighbor)
+                    if neighbor not in neighborhood and neighbor not in center:
                         neighborhood[neighbor] = neighbor._agents
+                        next_layer.append(neighbor)
+
             current_layer = next_layer
             if not current_layer:
-                break  # No more cells to explore
+                break
 
-        # Handle center inclusion
         if include_center:
             neighborhood[self] = self._agents
-        else:
-            neighborhood.pop(self, None)
 
         return neighborhood
 
@@ -293,6 +306,10 @@ class Cell:
         while preserving the connection keys.
         """
         state = super().__getstate__()
+        # Neighborhoods are derived from connections and must not be serialized.
+        # Store empty cache state for multiprocessing.
+        state[1]["_neighborhood_cache"] = {}
+        state[1]["_neighborhood_radius1"] = None
         # Replace neighbor objects with their coordinates to avoid deep recursion
         # while preserving the connection keys.
         state[1]["connections"] = {
@@ -300,6 +317,42 @@ class Cell:
         }
         return state
 
-    def _clear_cache(self):
-        """Helper function to clear local cache."""
-        self.get_neighborhood.cache_clear()
+    def __setstate__(self, state):
+        """Restore the state of the Cell.
+
+        Copying and pickling make arrays writeable again, so the position is
+        made read-only here, as it is when the cell is created.
+        """
+        dict_state, slot_state = state
+        if dict_state:
+            self.__dict__.update(dict_state)
+        for name, value in slot_state.items():
+            setattr(self, name, value)
+        if self._position is not None:
+            self._position.flags.writeable = False
+
+        # A copy that starts at this cell reaches the space through an agent in the
+        # cell, so the space was restored first and couldn't connect this cell yet.
+        if self._restored_cells is not None:
+            self._restore_connections(self._restored_cells)
+
+    def _restore_connections(self, cells: dict[Any, Cell]) -> None:
+        """Replace the coordinates in the connections by the cells themselves."""
+        self.connections = {
+            key: cells[coordinate] for key, coordinate in self.connections.items()
+        }
+
+    def _clear_cache(self) -> None:
+        """Clear all cached neighborhoods of the space after a topology change.
+
+        A neighborhood with a larger radius can change by a connection between two
+        other cells, so it isn't enough to clear those of this cell.
+        """
+        cells = self._cells_with_cache
+        if not cells:
+            return
+
+        for cell in cells:
+            cell._neighborhood_cache.clear()
+            cell._neighborhood_radius1 = None
+        cells.clear()

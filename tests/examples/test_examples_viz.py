@@ -3,6 +3,7 @@ import base64
 
 import playwright.sync_api
 import pytest
+import solara
 from IPython.display import display
 
 from mesa.examples import (
@@ -17,20 +18,38 @@ from mesa.examples import (
     WolfSheep,
 )
 from mesa.examples.advanced.pd_grid.model import PrisonersDilemmaScenario
+from mesa.examples.advanced.wolf_sheep.app import lineplot_component
 from mesa.examples.advanced.wolf_sheep.model import WolfSheepScenario
 from mesa.examples.basic.boid_flockers.model import BoidsScenario
 from mesa.examples.basic.boltzmann_wealth_model.model import BoltzmannScenario
 from mesa.examples.basic.schelling.model import SchellingScenario
-from mesa.visualization import SpaceRenderer
+from mesa.visualization import Slider, SpaceRenderer
 from mesa.visualization.components import AgentPortrayalStyle
 from mesa.visualization.components.matplotlib_components import PlotMatplotlib
-from mesa.visualization.solara_viz import SpaceRendererComponent
+from mesa.visualization.solara_viz import SpaceRendererComponent, UserInputs
 
 
 def space_component(model, agent_portrayal):
     """Render the model's space with a matplotlib SpaceRenderer."""
     renderer = SpaceRenderer(model).setup_agents(agent_portrayal).render()
     return SpaceRendererComponent(model, renderer)
+
+
+def screenshot_newest_image(page: playwright.sync_api.Page, attempts: int = 3) -> bytes:
+    """Take a screenshot of the newest image on the page.
+
+    A re-render can replace the image while Playwright waits for it to be
+    stable, which fails with "Element is not attached to the DOM". The newest
+    image is then looked up again and the screenshot retaken.
+    """
+    page.wait_for_selector("img")  # buffer for rendering
+    for _ in range(attempts - 1):
+        try:
+            return page.locator("img").last.screenshot()
+        except playwright.sync_api.Error as e:
+            if "not attached to the DOM" not in str(e):
+                raise
+    return page.locator("img").last.screenshot()
 
 
 def run_model_test(
@@ -56,13 +75,11 @@ def run_model_test(
 
         # Display and capture the initial visualizations
         display(space_viz)
-        page_session.wait_for_selector("img")  # buffer for rendering
-        initial_space = page_session.locator("img").last.screenshot()
+        initial_space = screenshot_newest_image(page_session)
 
         if measure_config:
             display(graph_viz)
-            page_session.wait_for_selector("img")
-            initial_graph = page_session.locator("img").last.screenshot()
+            initial_graph = screenshot_newest_image(page_session)
 
         # Run the model for specified number of steps
         model.run_for(steps)
@@ -76,13 +93,11 @@ def run_model_test(
 
         # Display and capture the updated visualizations
         display(space_viz)
-        page_session.wait_for_selector("img")
-        changed_space = page_session.locator("img").last.screenshot()
+        changed_space = screenshot_newest_image(page_session)
 
         if measure_config:
             display(graph_viz)
-            page_session.wait_for_selector("img")
-            changed_graph = page_session.locator("img").last.screenshot()
+            changed_graph = screenshot_newest_image(page_session)
 
         # Convert screenshots to base64 for comparison
         initial_space_encoding = base64.b64encode(initial_space).decode()
@@ -357,6 +372,13 @@ def test_pd_grid_model(solara_test, page_session: playwright.sync_api.Page):
     )
 
 
+def test_wolf_sheep_app_picks_the_plot_for_its_measures():
+    """The example builds its plot from the measures the model collects."""
+    for grass in (False, True):
+        model = WolfSheep(scenario=WolfSheepScenario(grass=grass, rng=42))
+        assert lineplot_component.f(model) is not None
+
+
 # fixme: model has no space, so test code breaks on this
 # @pytest.mark.filterwarnings("ignore::DeprecationWarning")
 # def test_alliance_model(solara_test, page_session: playwright.sync_api.Page):
@@ -373,3 +395,37 @@ def test_pd_grid_model(solara_test, page_session: playwright.sync_api.Page):
 #         solara_test=solara_test,
 #         page_session=page_session,
 #     )
+
+
+@pytest.mark.parametrize("value", [5, 5.0], ids=["int", "float"])
+def test_long_slider_label_leaves_room_for_the_slider(
+    solara_test, page_session: playwright.sync_api.Page, value
+):
+    """A long label wraps, instead of pushing the slider out of the sidebar."""
+    short, long = "Short label", "Mean time between an agent's arrivals, in days"
+    no_spaces = "probability_of_infection_per_contact"
+    params = {
+        "short": Slider(short, value, 0, 10),
+        "long": Slider(long, value, 0, 10),
+        "no_spaces": Slider(no_spaces, value, 0, 10),
+    }
+
+    # about the width of the Model Parameters card
+    inputs = UserInputs(params, on_change=lambda name, value: None)
+    display(solara.Column(children=[inputs], style={"width": "300px"}))
+
+    def width(label):
+        slider = page_session.locator(".v-input.v-slider", has_text=label)
+        return slider.locator(".v-slider-track__background").bounding_box()["width"]
+
+    # The style can reach the page after the sliders, so wait for it to take effect
+    page_session.wait_for_function(
+        """() => {
+            const tracks = [...document.querySelectorAll(".v-slider-track__background")];
+            return tracks.length === 3
+                && tracks.every((track) => track.getBoundingClientRect().width > 50);
+        }""",
+        timeout=10_000,
+    )
+    assert width(short) > width(long)
+    assert width(short) > width(no_spaces)

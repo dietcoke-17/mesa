@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import copy
+import math
+import random
 import traceback
-from collections.abc import Iterable
+import warnings
+from collections.abc import Iterable, Mapping
 from concurrent.futures import BrokenExecutor, as_completed
+from enum import Enum
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import pandas as pd
 
 from mesa.experimental.scenarios.exceptions import (
@@ -16,15 +22,38 @@ from mesa.experimental.scenarios.exceptions import (
     ModelRunException,
     OutcomeExtractionException,
     RunStageException,
+    TooManyFailuresException,
 )
 from mesa.experimental.scenarios.store import InMemoryStore, RunId
+from mesa.utils import convert_numpy_scalar, normalize_count, resolve_at_most
 
 if TYPE_CHECKING:
-    from concurrent.futures import Executor
+    from concurrent.futures import Executor, Future
 
     from mesa.experimental.scenarios import Scenario
     from mesa.experimental.scenarios.store import Reference, Store, Writer
     from mesa.model import Model
+
+
+def _describe_value(value: Any) -> Any:
+    """Return value as something that is the same after a round trip through JSON."""
+    if isinstance(value, dict):
+        return {str(k): _describe_value(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [_describe_value(v) for v in value]
+    if isinstance(value, np.generic):
+        try:
+            value = convert_numpy_scalar(value)
+        except TypeError:
+            value = str(value)
+    if isinstance(value, float) and not math.isfinite(value):
+        return repr(value)  # NaN isn't equal to itself
+    if value is None or type(value) in (bool, int, float, str):
+        return value
+    if isinstance(value, Enum):
+        return f"{type(value).__qualname__}.{value.name}"
+    # Without the module, because that is __main__ in the script that is run
+    return {"object": getattr(value, "__qualname__", type(value).__qualname__)}
 
 
 class RunConfiguration:
@@ -35,19 +64,20 @@ class RunConfiguration:
 
     - ``instantiate_model`` — construct a Model from a Scenario (default:
       ``model_class(*model_args, scenario=scenario, **model_kwargs)``).
-    - ``run_model`` — advance the model. Default delegates to ``model.run_until`` based on the ``until`` attribute.
+    - ``run_model`` — advance the model. Default delegates to ``model.run_until`` based on the ``until`` attribute, then stops the model.
       Override for alternative run control
     - ``extract_output`` — return a dict with outcome names as key and dataframes as values
 
-    Stopping is the model's responsibility. ``RunConfiguration`` only chooses
-    which run primitive to call.
+    The default ``run_model`` stops the model when it reaches ``until``, so
+    every run has an explicit end. A model that stops itself earlier keeps the
+    time it stopped at, and the stop after it does nothing.
 
     """
 
     def __init__(
         self,
         model_class: type[Model],
-        until: float | int,
+        until: float | int | np.integer | np.floating,
         model_args: list[Any] | None = None,
         model_kwargs: dict[str, Any] | None = None,
         outcomes: str | list[str] | None = None,
@@ -57,7 +87,10 @@ class RunConfiguration:
 
         Args:
             model_class: the model class to instantiate
-            until: until which time to run the model
+            until: until which time to run the model, a positive and finite
+                number (Python or NumPy), later than the time at which the model
+                starts. For models with endogenous stopping conditions, use something like
+                sys.maxsize or a very large float.
             model_args: any additional model arguments
             model_kwargs: any additional model keyword arguments
             outcomes: the outcomes to extract. If None, extract all outcomes.
@@ -68,10 +101,9 @@ class RunConfiguration:
 
         if not (isinstance(model_class, type) and issubclass(model_class, Model)):
             raise TypeError("model_class must be a subclass of Model")
-        if not isinstance(until, (int, float)):
-            raise TypeError("until must be an int or float")
-        if until <= 0:
-            raise ValueError("until must be positive")
+        until = normalize_count(until, "until")
+        if not 0 < until < math.inf:  # also rejects NaN
+            raise ValueError(f"until must be positive and finite, got {until}")
 
         self.model_class = model_class
         self.model_args = [] if model_args is None else model_args
@@ -86,6 +118,24 @@ class RunConfiguration:
             outcomes = [outcomes]
         self.outcomes = outcomes
 
+    def describe(self) -> dict[str, Any]:
+        """Describe this configuration with plain values that fit in a JSON file.
+
+        A store keeps this description, and ``resume_scenarios`` raises if it
+        differs from that of the configuration you resume with. It holds the name
+        of this class and all attributes, including those a subclass adds, except
+        for attributes that start with an underscore. Numbers, strings, booleans,
+        lists, dicts and enum members are kept. Of anything else only the name is
+        kept, or for an instance the name of its class, so changes inside such an
+        object aren't noticed. Changes in the code aren't noticed either.
+        """
+        attributes = {
+            name: _describe_value(value)
+            for name, value in vars(self).items()
+            if not name.startswith("_")
+        }
+        return {"class": type(self).__qualname__, **attributes}
+
     def instantiate_model(self, scenario: Scenario) -> Model:
         """Instantiate the model."""
         return self.model_class(
@@ -93,17 +143,27 @@ class RunConfiguration:
         )
 
     def run_model(self, model: Model) -> None:
-        """Run the model."""
+        """Run the model and stop it, so the run has an explicit end.
+
+        Raises:
+            ValueError: If the model already starts at ``until`` or later, for
+                example after a warm-up in its ``__init__``.
+        """
+        if model.time >= self.until:
+            raise ValueError(
+                f"until must be later than the time at which the model starts, "
+                f"got {self.until} for a model that starts at {model.time}"
+            )
         model.run_until(self.until)
+        model.stop()
 
     def extract_output(self, model: Model) -> dict[str, pd.DataFrame]:
         """Extract output from model."""
         recorder = getattr(model, self.data_recorder_attr_name)
 
-        if self.outcomes is None:
-            return recorder.get_all_dataframes()
-        else:
-            return {k: recorder.get_table_dataframe(k) for k in self.outcomes}
+        datasets = recorder.datasets
+        outcomes = datasets if self.outcomes is None else self.outcomes
+        return {name: datasets[name].to_pandas() for name in outcomes}
 
     def __call__(self, scenario: Scenario) -> dict[str, pd.DataFrame]:
         """Run the scenario and extract output."""
@@ -132,13 +192,28 @@ class RunConfiguration:
         # columns has nothing to persist. Caught here as EXTRACTING (not later as a
         # write error) because it is a statement about what extraction produced, not
         # about writing. A columned zero-row frame is valid and passes.
+        if not isinstance(output, Mapping):
+            raise OutcomeExtractionException(
+                RunId(scenario.scenario_id, scenario.replication_id), self.outcomes
+            )
         for name, frame in output.items():
-            if frame.shape[1] == 0:
+            if not isinstance(frame, pd.DataFrame) or frame.shape[1] == 0:
                 raise OutcomeExtractionException(
                     RunId(scenario.scenario_id, scenario.replication_id), [name]
                 )
 
         return output
+
+
+def _copy_with_own_rng(scenario: Scenario) -> Scenario:
+    """Return a copy of a scenario, with the same parameters and its own rng.
+
+    Without an executor, and in threads, a run would otherwise get the scenario
+    itself. If the model draws numbers from ``scenario.rng``, repeating the run then
+    gives other results. The parameters aren't copied, as they can be large.
+    """
+    shared = {id(value): value for _, value in scenario}
+    return copy.deepcopy(scenario, shared)
 
 
 def _safe_call(
@@ -160,7 +235,7 @@ def _safe_call(
     """
     run_id = RunId(scenario.scenario_id, scenario.replication_id)
     try:
-        outcome = config(scenario)
+        outcome = config(_copy_with_own_rng(scenario))
     except RunStageException as e:
         cause = e.__cause__ or e
         return None, FailureInfo(
@@ -181,6 +256,40 @@ def _safe_call(
     return ref, None
 
 
+def _get_result(
+    future: Future,
+) -> tuple[Reference, None] | tuple[None, FailureInfo]:
+    """Return what _safe_call returned in the worker, or why that didn't arrive.
+
+    Raises:
+        BrokenExecutor: if the executor can't run anything anymore
+    """
+    try:
+        return future.result()
+    except BrokenExecutor:
+        raise
+    except Exception as e:
+        # pickling failure or CancelledError on the return trip; record as failed and continue
+        return None, FailureInfo(
+            origin=FailureOrigin.WRITING,
+            exception_type=type(e).__name__,
+            message=str(e),
+            traceback="".join(traceback.format_exception(e)),
+        )
+
+
+def _is_mpi_executor(executor: Executor | None) -> bool:
+    """Whether ``executor`` comes from mpi4py (e.g. ``MPIPoolExecutor``).
+
+    Keyed on the executor's class rather than on environment variables: it is
+    the executor that decides where runs execute and how outcomes travel back,
+    and checking its module avoids importing mpi4py (an optional dependency).
+    """
+    if executor is None:
+        return False
+    return type(executor).__module__.split(".")[0] == "mpi4py"
+
+
 def run_scenarios(
     scenarios: Iterable[Scenario],
     config: RunConfiguration,
@@ -188,6 +297,7 @@ def run_scenarios(
     executor: Executor | None = None,
     store: Store | None = None,
     progress: bool = True,
+    max_failures: int | float | None = None,
 ) -> Store:
     """Run the scenarios and return a Store object.
 
@@ -195,7 +305,11 @@ def run_scenarios(
         scenarios: an iterable of scenarios to run
             Scenarios to execute. For replications, construct these via
             ``MyScenario.from_dataframe(df, replications=n)`` — replication is
-            handled at scenario construction, not here.
+            handled at scenario construction, not here. Each scenario needs its
+            own ``(scenario_id, replication_id)``: the store keeps one record per
+            pair, so scenarios that share one lose or mix their results. Since
+            ``from_dataframe`` numbers the scenarios of each call from 0, build
+            the whole design with one call.
         config: a RunConfiguration instance
             Per-scenario execution unit. Must be picklable when using a
             distributed executor (e.g., ProcessPoolExecutor).
@@ -208,19 +322,230 @@ def run_scenarios(
             ``DiskStore``: threads share one stream writer and can silently
             corrupt the output. Use a ``ProcessPoolExecutor`` or run
             sequentially instead.
+            On a cluster, pass an ``mpi4py.futures.MPIPoolExecutor`` and launch
+            the script under MPI, e.g. ``mpiexec -n 8 python -m mpi4py.futures
+            script.py``. Combine it with a ``DiskStore`` whose directory is on
+            a filesystem every rank can reach; workers then write their own
+            output and only small references travel to rank 0.
         store: the Storage backend to use
+            If None, a new ``InMemoryStore`` is created, which you only get once
+            this function returns. To keep the results when the sweep doesn't
+            finish, because of ``max_failures`` or because you interrupt it,
+            create the store yourself and pass it in. If you interrupt it,
+            runs that haven't started yet are canceled and stay pending. You can
+            then continue the sweep with ``resume_scenarios``.
         progress: whether to display the progress
             Display a progress bar via ``tqdm`` if installed.
+        max_failures: how many runs may fail before the sweep is stopped
+            An integer is a number of runs, and a float in (0.0, 1.0] is a
+            fraction of all scenarios. With 0, the first failure stops the sweep.
+            If None, the sweep always continues to the end. When more runs have
+            failed, runs that have started are finished and recorded, and the
+            others stay pending. Aborted runs don't count.
 
     Returns: a Store instance
 
+    Raises:
+        TooManyFailuresException: if more runs failed than max_failures allows.
+            Pass your own store to keep what was recorded until then.
+        TypeError: if max_failures is not an integer or float, or is a boolean.
+        ValueError: if max_failures is a negative integer, or a float not in the
+            range (0.0, 1.0].
+
+    Warns:
+        UserWarning: if any run failed or was aborted. The other runs are kept.
+
+    Examples:
+        Stop when more than 10 runs have failed, and look at what went wrong::
+
+            store = InMemoryStore()
+            try:
+                run_scenarios(scenarios, config, store=store, max_failures=10)
+            except TooManyFailuresException:
+                print(store.failed())
+
     """
-    if store is None:
+    is_own_store = store is None
+    if is_own_store:
         store = InMemoryStore()
+    _warn_if_mpi_without_disk(executor, store)
 
     scenarios = list(scenarios)
-    writer = store.writer()
+    allowed = _resolve_max_failures(max_failures, scenarios)
     store.write_scenarios(scenarios, config)
+    return _run(
+        scenarios, config, store, executor, progress, allowed, is_own_store=is_own_store
+    )
+
+
+def resume_scenarios(
+    config: RunConfiguration,
+    store: Store,
+    *,
+    executor: Executor | None = None,
+    progress: bool = True,
+    max_failures: int | float | None = None,
+    retry: Iterable[FailureOrigin] = (FailureOrigin.ABORTED, FailureOrigin.WRITING),
+) -> Store:
+    """Continue a parameter sweep that didn't finish.
+
+    Does the runs in the store that are still pending, and repeats the runs that
+    failed for one of the reasons in ``retry``. Runs that succeeded are kept.
+    The scenarios come from the store, with their random number generators, so
+    every run gives the same results as in a sweep that was never interrupted.
+    They are checked before the first run starts, because the scenario class can have
+    changed. A parameter that is new in the class gets its default.
+
+    Args:
+        config: a RunConfiguration instance
+            The same configuration the sweep was started with. You can change
+            the code of the model, for example to fix a bug, but the runs that
+            succeeded before aren't repeated.
+        store: the store of the sweep to resume
+            Load a store on disk with ``DiskStore.from_directory``. Don't resume
+            the same store from two jobs at the same time.
+        executor: an executor to run the scenarios
+            See ``run_scenarios``. It doesn't have to be the same kind of
+            executor, or have the same number of workers, as before. An executor
+            that broke can't be used again, so create a new one.
+        progress: whether to display the progress
+            See ``run_scenarios``. Only counts the runs that are done now.
+        max_failures: how many runs may fail before the sweep is stopped
+            See ``run_scenarios``. Only counts failures of the runs that are
+            done now, and a fraction is a fraction of those runs.
+        retry: which failed runs to repeat, given by where they failed
+            By default, runs that were aborted because the executor broke, and
+            runs whose results couldn't be written, for example because the disk
+            was full. After an error in the model or the configuration, a run
+            usually fails again until you fix it. Add ``FailureOrigin.RUNNING``,
+            ``INSTANTIATING`` or ``EXTRACTING`` to repeat those. Use
+            ``FailureOrigin`` itself to repeat all failed runs, and ``()`` to
+            repeat none of them.
+
+    Returns: the store that was passed in
+
+    Raises:
+        TooManyFailuresException: if more runs failed than max_failures allows.
+        TypeError: if max_failures is not an integer or float, or is a boolean, or if
+            a scenario that has to run doesn't have a value for a parameter that is
+            new in its class. An error from its ``__post_init__`` is raised as well.
+        ValueError: if the store holds no scenarios, if config differs from the
+            one the sweep was started with (see ``RunConfiguration.describe``), if
+            retry holds anything but ``FailureOrigin`` members, or if max_failures
+            is out of range.
+
+    Warns:
+        UserWarning: if any run failed or was aborted, or if runs that failed
+            before weren't repeated because of ``retry``. For a ``DiskStore``
+            also if the Mesa version or the git commit of the model has changed,
+            or if data of runs that succeeded is missing. Those runs are repeated.
+
+    Notes:
+        If a run crashes the process it runs in, for example because it needs too
+        much memory, all unfinished runs are recorded as aborted. Which run was
+        the cause isn't known, so repeating them repeats that run as well. The
+        runs are therefore done in a random order, so every time you resume, a
+        different part of the others gets done. The order doesn't change the
+        results, because every run has its own random number generator.
+
+    Examples:
+        Continue a sweep after the time limit of a cluster::
+
+            with (
+                DiskStore.from_directory("results", MyScenario) as store,
+                ProcessPoolExecutor(8) as executor,
+            ):
+                resume_scenarios(config, store, executor=executor)
+
+        Repeat all failed runs after fixing a bug::
+
+            resume_scenarios(config, store, retry=FailureOrigin)
+
+    """
+    if isinstance(retry, FailureOrigin):
+        retry = (retry,)
+    retry = {FailureOrigin(origin) for origin in retry}
+    scenarios = store.read_scenarios()
+    if not scenarios:
+        raise ValueError(
+            "the store holds no scenarios to resume; load an existing store on "
+            "disk with DiskStore.from_directory"
+        )
+    _resolve_max_failures(max_failures, scenarios)  # fail before changing the store
+    _warn_if_mpi_without_disk(executor, store)
+
+    store.start_session(config)
+    for run_id, record in (store.failed() | store.aborted()).items():
+        if record.failure.origin in retry:
+            store.mark_pending(run_id)
+
+    n_skipped = len(store.failed()) + len(store.aborted())
+    pending = store.pending()
+    todo = [
+        scenario
+        for scenario in scenarios
+        if RunId(scenario.scenario_id, scenario.replication_id) in pending
+    ]
+    for scenario in todo:
+        scenario._check_loaded()
+    # In the same order, a run that always crashes its worker would be one of the
+    # first again, and break the executor before most of the others are done
+    random.Random().shuffle(todo)
+    allowed = _resolve_max_failures(max_failures, todo)
+    _run(todo, config, store, executor, progress, allowed)
+
+    if n_skipped:
+        warnings.warn(
+            f"{n_skipped} of {len(scenarios)} runs failed before and were not "
+            "repeated, so their results are still missing. Use retry to choose "
+            "which failures to repeat, or retry=FailureOrigin to repeat all of them.",
+            UserWarning,
+            stacklevel=2,
+        )
+    return store
+
+
+def _warn_if_mpi_without_disk(executor: Executor | None, store: Store) -> None:
+    """Warn if every outcome has to travel through MPI to end up in memory."""
+    if _is_mpi_executor(executor) and isinstance(store, InMemoryStore):
+        warnings.warn(
+            "Running on an MPI executor with an InMemoryStore: every outcome is "
+            "pickled through MPI back to rank 0 and held in its memory. Pass "
+            "store=DiskStore(<directory on a filesystem shared by all ranks>) "
+            "so workers write their own output instead.",
+            UserWarning,
+            stacklevel=3,
+        )
+
+
+def _resolve_max_failures(
+    max_failures: int | float | None, scenarios: list[Scenario]
+) -> int | float:
+    """Return how many of the scenarios may fail."""
+    if max_failures is None:
+        return math.inf
+    return resolve_at_most(max_failures, len(scenarios), "max_failures")
+
+
+def _run(
+    scenarios: list[Scenario],
+    config: RunConfiguration,
+    store: Store,
+    executor: Executor | None,
+    progress: bool,
+    allowed: int | float,
+    is_own_store: bool = False,
+) -> Store:
+    """Run scenarios that are pending in the store, and record the results.
+
+    Shared by ``run_scenarios`` and ``resume_scenarios``, which describe the
+    arguments, the exception and the warning. ``allowed`` is the number of runs
+    that may fail, and ``is_own_store`` is whether ``run_scenarios`` made the store,
+    so the caller can't get to it if this raises.
+    """
+    writer = store.writer()
+    failures: list[FailureInfo] = []
+    run_ids = {RunId(s.scenario_id, s.replication_id) for s in scenarios}
 
     def _bar(iterable):
         if not progress:
@@ -241,45 +566,74 @@ def run_scenarios(
         else:
             run_id = RunId(scenario.scenario_id, scenario.replication_id)
             store.mark_failed(run_id, failure)
+            failures.append(failure)
 
     if executor is None:
         # Sequential: run in the loop so the bar advances per scenario.
         for scenario in _bar(scenarios):
             _record(scenario, _safe_call(config, scenario, writer))
+            if len(failures) > allowed:
+                break
     else:
-        futures = {
-            executor.submit(_safe_call, config, scenario, writer): scenario
-            for scenario in scenarios
-        }
+        futures: dict[Future, Scenario] = {}
         try:
-            for future in _bar(as_completed(futures)):
-                scenario = futures[future]
-                try:
-                    result = future.result()
-                except BrokenExecutor:
-                    raise
-                except Exception as e:
-                    # pickling failure or CancelledError on the return trip; record as failed and continue
-                    result = (
-                        None,
-                        FailureInfo(
-                            origin=FailureOrigin.WRITING,
-                            exception_type=type(e).__name__,
-                            message=str(e),
-                            traceback="".join(traceback.format_exception(e)),
-                        ),
-                    )
-                _record(scenario, result)
-        except BrokenExecutor as e:
-            cause = e.__cause__ or e
-            for entry in list(store.pending()):
-                store.mark_aborted(
-                    entry,
-                    FailureInfo(
-                        origin=FailureOrigin.ABORTED,
-                        exception_type=type(cause).__name__,
-                        message=str(cause),
-                        traceback="".join(traceback.format_exception(e)),
-                    ),
+            # Inside the try, because the first runs can start, and an interrupt can
+            # come, before all runs are submitted
+            for scenario in scenarios:
+                futures[executor.submit(_safe_call, config, scenario, writer)] = (
+                    scenario
                 )
+            unrecorded = set(futures)
+            for future in _bar(as_completed(futures)):
+                unrecorded.discard(future)
+                _record(futures[future], _get_result(future))
+                if len(failures) > allowed:
+                    # A run that has started can't be canceled, so wait for those
+                    started = [f for f in unrecorded if not f.cancel()]
+                    for other in as_completed(started):
+                        _record(futures[other], _get_result(other))
+                    break
+        except BrokenExecutor as e:
+            failure = FailureInfo(
+                origin=FailureOrigin.ABORTED,
+                exception_type=type(e).__name__,
+                message=str(e),
+                traceback="".join(traceback.format_exception(e)),
+            )
+            # Runs that were canceled above never started, so those stay pending
+            canceled = {
+                RunId(scenario.scenario_id, scenario.replication_id)
+                for future, scenario in futures.items()
+                if future.cancelled()
+            }
+            # The store can also have pending runs of an earlier sweep
+            for run_id in (store.pending().keys() & run_ids) - canceled:
+                store.mark_aborted(run_id, failure)
+                failures.append(failure)
+        finally:
+            # After an error or an interrupt, the executor would still do the runs
+            # that are waiting, and nothing would record them
+            for future in futures:
+                future.cancel()
+
+    n_failed = sum(f.origin is not FailureOrigin.ABORTED for f in failures)
+    if n_failed > allowed:
+        raise TooManyFailuresException(
+            n_failed,
+            len(scenarios),
+            len(store.pending().keys() & run_ids),
+            failures[0],
+            results_lost=is_own_store,
+        )
+
+    if failures:
+        first = failures[0]
+        warnings.warn(
+            f"{len(failures)} of {len(scenarios)} runs did not succeed. First error "
+            f"({first.origin.value}): {first.exception_type}: "
+            f"{first.message.rstrip().removesuffix('.')}. "
+            "See store.failed() and store.aborted() for details.",
+            UserWarning,
+            stacklevel=3,
+        )
     return store

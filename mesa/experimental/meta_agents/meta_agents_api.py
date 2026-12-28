@@ -9,15 +9,23 @@ from dataclasses import dataclass
 from typing import Any
 
 from mesa.agent import Agent, AgentSet
-from mesa.experimental.mesa_signals import ModelSignals
-from mesa.experimental.mesa_signals.signals_util import Message
 
 from .backend import MembershipBackend, RelationKey, Triplet
 from .meta_agent import (
     MetaAgent,
     _create_meta_agent_instance,
     _deduplicate_preserving_order,
+    _unique_id_sort_key,
 )
+
+
+def _triplet_sort(triplet: Triplet) -> tuple[int, int, str]:
+    """Return a sort key based on agent ID, group ID, and relation."""
+    return (
+        _unique_id_sort_key(triplet[0]),
+        _unique_id_sort_key(triplet[1]),
+        repr(triplet[2]),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,17 +88,16 @@ class MetaAgents:
         self.model = model
         self.backend = backend or MembershipBackend()
         model.meta_agents = self
-        self.model.observe("agents", ModelSignals.AGENT_REMOVED, self._on_agent_removed)
+        self.model._register_agent_removal_callback(self._remove_entity)
 
-    def _on_agent_removed(self, signal: Message | Any) -> None:
-        """Deactivate memberships when a live agent leaves the model."""
-        if hasattr(signal, "additional_kwargs"):
-            args = signal.additional_kwargs.get("args")
-            agent = args[0] if args else signal.additional_kwargs.get("agent")
-        else:
-            agent = signal
-        if agent is not None:
-            self.deactivate(agent)
+    def _validate_agent(
+        self, entity: Any, *, role: str, require_live: bool = True
+    ) -> None:
+        """Validate that an entity is an agent and optionally still registered."""
+        if not isinstance(entity, Agent):
+            raise TypeError(f"{role} must be an Agent, got {type(entity).__name__}")
+        if require_live and entity not in self.model.agents:
+            raise ValueError(f"{role} {entity!r} is not registered in the model")
 
     def _resolve_group(self, group: Hashable) -> Any:
         """Resolve a group from a live object or group name."""
@@ -116,14 +123,7 @@ class MetaAgents:
     def _resolve_view(self, entity: Any, triplets: Iterable[Triplet]) -> MembershipView:
         """Convert backend triplets into a user-facing snapshot."""
         resolved_edges: list[MembershipEdge] = []
-        for agent, group, relation in sorted(
-            triplets,
-            key=lambda triplet: (
-                str(triplet[0]),
-                str(triplet[1]),
-                repr(triplet[2]),
-            ),
-        ):
+        for agent, group, relation in sorted(triplets, key=_triplet_sort):
             resolved_edges.append(
                 MembershipEdge(
                     agent=agent,
@@ -136,6 +136,11 @@ class MetaAgents:
             subject=entity,
             memberships=tuple(resolved_edges),
         )
+
+    def _remove_entity(self, entity: Hashable) -> None:
+        """Remove all incident memberships for one entity without building a snapshot."""
+        self.backend.remove_agent(entity)
+        self.backend.remove_group(entity)
 
     def _detach_entity(self, entity: Hashable) -> MembershipView:
         """Remove all incident memberships for one entity."""
@@ -175,7 +180,8 @@ class MetaAgents:
             new_agent_class: The group's class name. A group with this name is
                 reused if any of ``agents`` already belongs to it; otherwise a
                 new group with this name is created.
-            agents: Initial members of the group.
+            agents: Initial members of the group. Each must be an ``Agent``
+                registered in the model.
             mesa_agent_type: Mesa ``Agent`` class used as the base class of the
                 group agent. Defaults to ``Agent`` when omitted. Ignored when
                 an existing group is reused. Pass a custom ``Agent`` subclass
@@ -183,16 +189,26 @@ class MetaAgents:
             meta_attributes: Attributes to set on the group. When a group is
                 reused, these are set on the existing group.
             meta_methods: Methods to bind to the group. When a group is
-                reused, these are bound to the existing group.
+                reused, these are bound to the existing group. Injected methods
+                are callable bindings exposing ``__func__`` and ``__self__``,
+                not native ``types.MethodType`` instances. This experimental
+                representation may be revisited when meta-agents are promoted
+                to the stable API.
             relation: Membership relation label for ``agents`` (default
                 ``"member"``). Ignored when ``memberships`` is given.
             memberships: Alternative to ``agents``; a list of
                 ``(member, relation)`` tuples so each member can get its own
-                relation label. When given, ``agents`` and ``relation`` are
-                ignored.
+                relation label. Each member must be an ``Agent`` registered in
+                the model. When given, ``agents`` and ``relation`` are ignored.
 
         Returns:
             The group agent (newly created or existing).
+
+        Raises:
+            TypeError: If an initial member is not an ``Agent`` or a value in
+                ``meta_methods`` is not callable. Both checks happen before
+                creating or updating a group.
+            ValueError: If an initial member is not registered in the model.
 
         Examples:
             Install the membership manager on a model and create a few agents:
@@ -240,6 +256,15 @@ class MetaAgents:
         else:
             agents = _deduplicate_preserving_order(agents)
 
+        for agent in agents:
+            self._validate_agent(agent, role="member")
+
+        for name, method in (meta_methods or {}).items():
+            if not callable(method):
+                raise TypeError(
+                    f"meta_methods[{name!r}] must be callable, got {type(method).__name__}"
+                )
+
         meta_agent = _create_meta_agent_instance(
             self.model,
             new_agent_class,
@@ -265,13 +290,21 @@ class MetaAgents:
         member: Hashable,
         relation: RelationKey = "member",
     ) -> MembershipView:
-        """Add one member to one group."""
-        if (
-            member not in self.model.agents._agents
-        ):  # use internal attribute for optimization
-            raise ValueError(f"member {member!r} is not registered in the model")
+        """Add one member to one group.
+
+        ``group`` must be a registered group agent or the name of one;
+        ``member`` must be a registered ``Agent``.
+
+        Raises:
+            TypeError: If ``group`` is not an ``Agent`` or group name, or
+                ``member`` is not an ``Agent``.
+            ValueError: If ``group`` or ``member`` is not registered in the
+                model, or the group name is missing or ambiguous.
+        """
+        self._validate_agent(member, role="member")
 
         group = self._resolve_group(group)
+        self._validate_agent(group, role="group")
 
         self.backend.add_membership(member, group, relation)
         return self.query_memberships(member)
@@ -282,8 +315,22 @@ class MetaAgents:
         member: Hashable,
         relation: RelationKey = "member",
     ) -> MembershipView:
-        """Remove one member from one group."""
+        """Remove one member from one group.
+
+        ``group`` may be a live group object or the name of a live group.
+        ``member`` must be an ``Agent``, and may already be removed. A removed
+        group can only be passed as an object; name lookup only searches live
+        agents. Removing an already-removed member is a no-op.
+
+        Raises:
+            TypeError: If ``group`` is not an ``Agent`` or group name, or
+                ``member`` is not an ``Agent``.
+            ValueError: If a group name is missing or ambiguous.
+        """
+        self._validate_agent(member, role="member", require_live=False)
+
         group = self._resolve_group(group)
+        self._validate_agent(group, role="group", require_live=False)
 
         self.backend.remove_membership(member, group, relation)
         return self.query_memberships(member)
@@ -293,14 +340,20 @@ class MetaAgents:
     ) -> AgentSet:
         """Return the live members of one group as an AgentSet."""
         group = self._resolve_group(group)
-        members = sorted(self.backend.agents_of(group, relation=relation), key=str)
+        members = sorted(
+            self.backend.agents_of(group, relation=relation),
+            key=_unique_id_sort_key,
+        )
         return AgentSet(members, random=self.model.random)
 
     def groups_of(
         self, agent: Hashable, relation: RelationKey | None = None
     ) -> AgentSet:
         """Return the live groups that contain one agent as an AgentSet."""
-        groups = sorted(self.backend.groups_of(agent, relation=relation), key=str)
+        groups = sorted(
+            self.backend.groups_of(agent, relation=relation),
+            key=_unique_id_sort_key,
+        )
         return AgentSet(groups, random=self.model.random)
 
     def query_memberships(
@@ -346,9 +399,9 @@ class MetaAgents:
         ----------
         level : int
             Non-negative containment depth relative to ``root``.
-        root : Hashable
-            Hierarchy root (live agent or unique id). Must be registered on
-            this model's membership manager.
+        root : Agent
+            Live agent object registered with this model to use as the
+            hierarchy root.
         relation : RelationKey or None, default ``"member"``
             Membership relation to traverse. ``None`` includes all relations.
 
@@ -360,7 +413,8 @@ class MetaAgents:
         Raises:
         ------
         ValueError
-            If ``level`` is negative or ``root`` is not in the model.
+            If ``level`` is negative or ``root`` is not a registered agent
+            in this model. Passing a ``unique_id`` as ``root`` raises this error.
 
         Examples:
         --------
@@ -401,7 +455,7 @@ class MetaAgents:
                 continue
             members = sorted(
                 self.backend.agents_of(group, relation=relation),
-                key=str,
+                key=_unique_id_sort_key,
             )
             for member in members:
                 if member in visited:
@@ -461,6 +515,7 @@ class MetaAgents:
             min_size, max_size = size
             size_range = range(min_size, max_size + 1)
 
+        group = tuple(group)
         combinations = []
         for candidate_group in itertools.chain.from_iterable(
             itertools.combinations(group, combination_size)

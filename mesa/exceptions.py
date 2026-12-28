@@ -4,6 +4,14 @@
 class MesaException(Exception):  # noqa: N818
     """Base class for all Mesa-specific exceptions."""
 
+    def __reduce__(self):
+        """Rebuild from the message, since subclasses take other arguments.
+
+        Pickle calls the class with ``self.args``, which holds only the message,
+        so an exception raised in a worker process would not reach the parent.
+        """
+        return Exception.__new__, (type(self), *self.args), self.__dict__
+
 
 class SpaceException(MesaException):
     """Base exception for errors in the discrete_space module."""
@@ -22,6 +30,25 @@ class CellFullException(SpaceException):
         super().__init__(f"Cell at coordinate {coordinate} is full.")
 
 
+class CellNotEmptyException(SpaceException):
+    """Raised when attempting to remove a cell that contains agents."""
+
+    def __init__(self, coordinate, agent_count):
+        """Initialize the exception.
+
+        Args:
+            coordinate: The coordinate tuple of the occupied cell.
+            agent_count: The number of agents occupying the cell.
+        """
+        self.coordinate = coordinate
+        self.agent_count = agent_count
+        agent_label = "agent" if agent_count == 1 else "agents"
+        super().__init__(
+            f"Cell at coordinate {coordinate} is not empty; it contains "
+            f"{agent_count} {agent_label}."
+        )
+
+
 class AgentMissingException(MesaException):
     """Raised when attempting to remove an agent that is not in the cell."""
 
@@ -37,8 +64,13 @@ class AgentMissingException(MesaException):
         super().__init__(f"Agent {agent.unique_id} is not in cell {coordinate}.")
 
 
-class CellMissingException(SpaceException):
-    """Raised when attempting to access or remove a cell that does not exist."""
+class CellMissingException(SpaceException, KeyError):  # noqa: N818
+    """Raised when attempting to access or remove a cell that does not exist.
+
+    It is also a KeyError, as looking up a cell works like looking up a key.
+    """
+
+    __str__ = Exception.__str__  # KeyError puts quotes around the message
 
     def __init__(self, coordinate):
         """Initialize the exception.

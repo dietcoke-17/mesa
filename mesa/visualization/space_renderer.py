@@ -11,6 +11,8 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
+    from matplotlib.colors import Colormap
+
     from mesa.visualization.components import PropertyLayerStyle
 
 import altair as alt
@@ -46,25 +48,32 @@ class SpaceRenderer:
     The renderer captures the model's space during initialization. If the
     model's grid or space is replaced afterward, the renderer will continue
     using the originally captured space. Create a new SpaceRenderer instance
-    to render the replacement space.
+    to render the replacement space. In SolaraViz this isn't needed, because it
+    looks up the space again every time it draws.
     """
 
     def __init__(
         self,
         model: mesa.Model,
         backend: Literal["matplotlib", "altair"] | None = "matplotlib",
+        *,
+        space: str | None = None,
     ):
         """Initialize the space renderer.
 
         Args:
             model (mesa.Model): The Mesa model to render.
             backend (Literal["matplotlib", "altair"] | None): The visualization backend to use.
+            space: The name of the model attribute with the space to draw, such as
+                "city" for model.city. By default model.grid, or else model.space.
         """
-        self.space = getattr(model, "grid", getattr(model, "space", None))
+        self.space_name = space
+        self.space = self._find_space(model)
 
         self.space_drawer = self._get_space_drawer()
 
         self.space_mesh = None
+        self._structure_enabled = False
         self.agent_mesh = None
         self.property_layer_mesh = None
 
@@ -90,6 +99,19 @@ class SpaceRenderer:
             raise ValueError(f"Unsupported backend: {backend}")
 
         self.backend_renderer.initialize_canvas()
+
+    def _find_space(self, model: mesa.Model):
+        """Return the space of the model to draw."""
+        if self.space_name is not None:
+            return getattr(model, self.space_name)
+        space = getattr(model, "grid", getattr(model, "space", None))
+        if space is None:
+            raise ValueError(
+                f"Found no space in `grid` or `space` of {type(model).__name__}. To draw "
+                "a space with another name, such as model.city, use "
+                'SpaceRenderer(model, space="city"). SolaraViz takes it as `renderer`.'
+            )
+        return space
 
     def _get_space_drawer(self):
         """Get appropriate space drawer based on space type.
@@ -118,6 +140,23 @@ class SpaceRenderer:
             "Supported types are OrthogonalGrid, HexGrid, ContinuousSpace, VoronoiGrid, and Network."
         )
 
+    def _update_space_drawer(self):
+        """Make sure the drawer fits the space and the configured dimensions.
+
+        After a reset, the model has another space, which can have another size. The
+        drawer of a network reads the positions of the nodes when it's made, and nodes
+        can be added, removed or replaced during a run.
+        """
+        if isinstance(self.space, Network) or self.space_drawer.space is not self.space:
+            self.space_drawer = self._get_space_drawer()
+            self.backend_renderer.space_drawer = self.space_drawer
+
+        # setup_structure() only stores viz_dims. Apply it before anything is drawn,
+        # because the size of the chart and the agents' positions depend on it.
+        viz_dims = self.draw_space_kwargs.get("viz_dims")
+        if viz_dims is not None and hasattr(self.space_drawer, "set_viz_dims"):
+            self.space_drawer.set_viz_dims(viz_dims)
+
     def _map_coordinates(self, arguments):
         """Map agent coordinates to appropriate space coordinates.
 
@@ -133,9 +172,10 @@ class SpaceRenderer:
             self.space,
             OrthogonalGrid | HexGrid | VoronoiGrid | ContinuousSpace | Network,
         ):
-            # Agent positions already come from cell.position (or agent.position),
-            # which is the physical position, so they can be used directly.
-            # HexGrid stores the hexagon centre there, the same point the drawer uses.
+            # Agent positions come from _get_agent_pos: cell.coordinate for orthogonal
+            # grids, which are drawn in cell coordinates, and cell.position (or
+            # agent.position) for the other spaces. HexGrid stores the hexagon centre
+            # there, the same point the drawer uses.
             mapped_arguments["loc"] = arguments["loc"].astype(float)
 
         return mapped_arguments
@@ -152,36 +192,79 @@ class SpaceRenderer:
         Returns:
             SpaceRenderer: The current instance for method chaining.
         """
-        self.draw_space_kwargs = kwargs
+        self.draw_space_kwargs = self._resolve_chart_size(kwargs)
+        self._structure_enabled = True
         self.space_mesh = None
 
         return self
 
-    def setup_agents(self, agent_portrayal: Callable, **kwargs) -> SpaceRenderer:
+    def setup_agents(
+        self,
+        agent_portrayal: Callable,
+        *,
+        cmap: str | list | Colormap | None = None,
+        vmin: float | None = None,
+        vmax: float | None = None,
+        colorbar: bool = False,
+        colorbar_label: str | None = None,
+        **kwargs,
+    ) -> SpaceRenderer:
         """Setup agents on the space without drawing.
 
+        cmap, vmin and vmax set the color scale of agents whose color is a number,
+        and colorbar shows that scale next to the space, in both backends.
+
         Args:
-            agent_portrayal (Callable): Function that takes an agent and returns AgentPortrayalStyle.
+            agent_portrayal (Callable): Function that takes an agent and returns AgentPortrayalStyle,
+                or None to leave the agent out of the drawing.
+            cmap: Colormap for agents whose color is a number, as a name, a list
+                of colors or a Matplotlib Colormap. Defaults to "viridis".
+            vmin: The value drawn in the first color of cmap. Defaults to the
+                lowest agent color.
+            vmax: The value drawn in the last color of cmap. Defaults to the
+                highest agent color.
+            colorbar: Whether to show a colorbar for the agents' colors. It is
+                only drawn when at least one agent has a numeric color.
+            colorbar_label: The label of the colorbar.
             **kwargs: Additional keyword arguments for the setup function.
             Checkout respective `SpaceDrawer` class on details how to pass **kwargs.
 
         Returns:
             SpaceRenderer: The current instance for method chaining.
+
+        Raises:
+            ValueError: If both vmin and vmax are given and vmin is greater than vmax,
+                or if colorbar_label is given without colorbar.
         """
+        if vmin is not None and vmax is not None and vmin > vmax:
+            raise ValueError(
+                f"vmin ({vmin}) must be less than or equal to vmax ({vmax})"
+            )
+        if colorbar_label is not None and not colorbar:
+            raise ValueError("colorbar_label needs colorbar=True")
+
+        color_scale = {"cmap": cmap, "vmin": vmin, "vmax": vmax}
+        kwargs.update({k: v for k, v in color_scale.items() if v is not None})
+        if colorbar:
+            kwargs.update(colorbar=True, colorbar_label=colorbar_label)
+
         self.agent_portrayal = agent_portrayal
-        self.draw_agent_kwargs = kwargs
+        self.draw_agent_kwargs = self._resolve_chart_size(kwargs)
         self.agent_mesh = None
 
         return self
 
     def setup_property_layer(
-        self, property_layer_portrayal: Callable | dict | PropertyLayerStyle
+        self, property_layer_portrayal: Callable | PropertyLayerStyle
     ) -> SpaceRenderer:
         """Setup property layers on the space without drawing.
 
+        A layer fills the cells of a grid or a VoronoiGrid, and colors the nodes of a
+        Network.
+
         Args:
-            property_layer_portrayal (Callable | dict | PropertyLayerStyle): A PropertyLayerStyle,
-                a function that produces a PropertyLayerStyle instance, or a dictionary specifying portrayal parameters.
+            property_layer_portrayal (Callable | PropertyLayerStyle): A PropertyLayerStyle,
+                or a function that produces a PropertyLayerStyle instance.
 
         Returns:
             SpaceRenderer: The current instance for method chaining.
@@ -190,6 +273,63 @@ class SpaceRenderer:
         self.property_layer_mesh = None
 
         return self
+
+    @staticmethod
+    def _resolve_chart_size(kwargs: dict) -> dict:
+        """Rename width and height to chart_width and chart_height, and drop None.
+
+        A size of None means the same as leaving it out. Matplotlib ignores the
+        chart size with a warning.
+        """
+        for side in ("width", "height"):
+            key = f"chart_{side}"
+            values = {kwargs.pop(name, None) for name in (side, key)} - {None}
+            if len(values) > 1:
+                raise ValueError(f"{side} and {key} must be the same.")
+            if values:
+                kwargs[key] = values.pop()
+        return kwargs
+
+    def _get_altair_chart_size(self):
+        """Chart size for the Altair backend, or no arguments for other backends.
+
+        A chart_width or chart_height given to setup_structure or setup_agents is
+        used for every layer. If only one of the two is given, the other is
+        derived from the proportions of the space. Altair can only layer charts
+        that have the same size.
+
+        Raises:
+            ValueError: If setup_structure and setup_agents get different sizes.
+        """
+        if self.backend != "altair":
+            return {}
+        width, height = self.space_drawer.get_chart_size()
+        given = {}
+        for key in ("chart_width", "chart_height"):
+            values = {
+                kwargs[key]
+                for kwargs in (self.draw_space_kwargs, self.draw_agent_kwargs)
+                if kwargs.get(key) is not None
+            }
+            if len(values) > 1:
+                raise ValueError(
+                    f"setup_structure and setup_agents got different values for "
+                    f"{key}: {sorted(values, key=repr)}. They must be the same."
+                )
+            if values:
+                given[key] = values.pop()
+        if self.space_drawer.keeps_aspect:
+            if (
+                isinstance(given.get("chart_width"), (int, float))
+                and "chart_height" not in given
+            ):
+                given["chart_height"] = round(given["chart_width"] * height / width)
+            elif (
+                isinstance(given.get("chart_height"), (int, float))
+                and "chart_width" not in given
+            ):
+                given["chart_width"] = round(given["chart_height"] * width / height)
+        return {"chart_width": width, "chart_height": height, **given}
 
     def draw_structure(self, **kwargs):
         """Draw the space structure.
@@ -208,42 +348,24 @@ class SpaceRenderer:
                 PendingDeprecationWarning,
                 stacklevel=2,
             )
-            self.draw_space_kwargs.update(kwargs)
+            self.setup_structure(**(self.draw_space_kwargs | kwargs))
 
-        # Network-specific: the space instance is replaced on every model reset.
-        # If the drawer still references the old space its layout positions belong
-        # to the previous (now stale) graph.  Rebuild before drawing edges so that
-        # the structure is always consistent with the current space.
-        if (
-            isinstance(self.space, Network)
-            and self.space_drawer.space is not self.space
-        ):
-            self.space_drawer = self._get_space_drawer()
-            self.backend_renderer.space_drawer = self.space_drawer
-
-        self.space_mesh = self.backend_renderer.draw_structure(**self.draw_space_kwargs)
+        self._update_space_drawer()
+        self.space_mesh = self.backend_renderer.draw_structure(
+            **{**self._get_altair_chart_size(), **self.draw_space_kwargs}
+        )
+        self._structure_enabled = True
         return self.space_mesh
 
-    def draw_agents(self, agent_portrayal=None, **kwargs):
+    def draw_agents(self, **kwargs):
         """Draw agents on the space.
 
         Args:
-            agent_portrayal: (Deprecated) Function that takes an agent and returns AgentPortrayalStyle.
-                            Use setup_agents() instead.
             **kwargs: (Deprecated) Additional keyword arguments for drawing.
 
         Returns:
             The visual representation of the agents.
         """
-        if agent_portrayal is not None:
-            warnings.warn(
-                "Passing agent_portrayal to draw_agents() is deprecated and will be removed in Mesa 4.0. "
-                "Use setup_agents(agent_portrayal, **kwargs) before calling draw_agents()."
-                "See https://mesa.readthedocs.io/latest/migration_guide.html#passing-portrayal-arguments-to-draw-methods",
-                FutureWarning,
-                stacklevel=2,
-            )
-            self.agent_portrayal = agent_portrayal
         if kwargs:
             warnings.warn(
                 "Passing kwargs to draw_agents() is deprecated. "
@@ -253,6 +375,8 @@ class SpaceRenderer:
             )
             self.draw_agent_kwargs.update(kwargs)
 
+        self._update_space_drawer()
+
         # Prepare data for agent plotting
         arguments = self.backend_renderer.collect_agent_data(
             self.space, self.agent_portrayal, default_size=self.space_drawer.s_default
@@ -260,17 +384,12 @@ class SpaceRenderer:
         arguments = self._map_coordinates(arguments)
 
         self.agent_mesh = self.backend_renderer.draw_agents(
-            arguments, **self.draw_agent_kwargs
+            arguments, **{**self._get_altair_chart_size(), **self.draw_agent_kwargs}
         )
         return self.agent_mesh
 
-    def draw_property_layer(self, property_layer_portrayal=None):
+    def draw_property_layer(self):
         """Draw property layers on the space.
-
-        Args:
-            property_layer_portrayal: (Deprecated) A PropertyLayerStyle, a function that produces
-            a PropertyLayerStyle instance, or a dictionary specifying portrayal parameters.
-            Use setup_property_layer() instead.
 
         Returns:
             The visual representation of the property layers.
@@ -278,66 +397,13 @@ class SpaceRenderer:
         Raises:
             Exception: If no property layers are found on the space.
         """
-        if property_layer_portrayal is not None:
-            warnings.warn(
-                "Passing property_layer_portrayal to draw_property_layer() is deprecated and will be removed in Mesa 4.0. "
-                "Use setup_property_layer(property_layer_portrayal) before calling draw_property_layer()."
-                "See https://mesa.readthedocs.io/latest/migration_guide.html#passing-portrayal-arguments-to-draw-methods",
-                FutureWarning,
-                stacklevel=2,
-            )
-            self.property_layer_portrayal = property_layer_portrayal
-
         # Import here to avoid circular imports
         from mesa.visualization.components import PropertyLayerStyle  # noqa: PLC0415
-
-        def _dict_to_callable(portrayal_dict):
-            """Convert legacy dict portrayal to callable.
-
-            Args:
-                portrayal_dict (dict): Dictionary with portrayal parameters.
-
-            Returns:
-                Callable: Function that returns PropertyLayerStyle.
-            """
-
-            def style_callable(layer_object):
-                layer_name = layer_object
-                params = portrayal_dict.get(layer_name)
-
-                warnings.warn(
-                    (
-                        "The property_layer_portrayal dict is deprecated and will be removed in Mesa 4.0. "
-                        "Please use a callable that returns a PropertyLayerStyle instance instead. "
-                        "For more information, refer to the migration guide: "
-                        "https://mesa.readthedocs.io/latest/migration_guide.html#defining-portrayal-components"
-                    ),
-                    FutureWarning,
-                    stacklevel=2,
-                )
-
-                if params is None:
-                    return None
-
-                return PropertyLayerStyle(
-                    color=params.get("color"),
-                    colormap=params.get("colormap"),
-                    alpha=params.get("alpha", PropertyLayerStyle.alpha),
-                    vmin=params.get("vmin"),
-                    vmax=params.get("vmax"),
-                    colorbar=params.get("colorbar", PropertyLayerStyle.colorbar),
-                )
-
-            return style_callable
 
         property_layers = self.space.property_layers
 
         # Convert portrayal to callable if needed
-        if isinstance(self.property_layer_portrayal, dict):
-            self.property_layer_portrayal = _dict_to_callable(
-                self.property_layer_portrayal
-            )
-        elif isinstance(self.property_layer_portrayal, PropertyLayerStyle):
+        if isinstance(self.property_layer_portrayal, PropertyLayerStyle):
             # Capture the style instance to avoid circular reference
             style = self.property_layer_portrayal
             self.property_layer_portrayal = lambda _: style
@@ -347,13 +413,30 @@ class SpaceRenderer:
         if number_of_props < 1:
             raise Exception("No property layers were found on the space.")
 
+        self._update_space_drawer()
+        kwargs = self._get_altair_chart_size()
+        if isinstance(self.space, Network):
+            # A layer colors the nodes, so it has the size of the nodes
+            size = "size" if self.backend == "altair" else "node_size"
+            node_kwargs = self.draw_space_kwargs.get("node_kwargs", {})
+            if size in node_kwargs:
+                kwargs["node_size"] = node_kwargs[size]
         self.property_layer_mesh = self.backend_renderer.draw_property_layer(
-            self.space, property_layers, self.property_layer_portrayal
+            self.space, property_layers, self.property_layer_portrayal, **kwargs
         )
         return self.property_layer_mesh
 
+    def _stack_charts(self, structure, property_layers, agents) -> list:
+        """Return the Altair charts that exist, from the bottom to the top."""
+        charts = [property_layers, structure, agents]
+        if isinstance(self.space, Network):
+            charts = [structure, property_layers, agents]  # a layer colors the nodes
+        return [chart for chart in charts if chart]
+
     def render(self, agent_portrayal=None, property_layer_portrayal=None, **kwargs):
         """Render the complete space with structure, agents, and property layers.
+
+        Calling it again shows the current state of the model. The space is drawn again, so axis limits set by the user are reset.
 
         Args:
             agent_portrayal: (Deprecated) Function for agent portrayal. Use setup_agents() instead.
@@ -389,15 +472,22 @@ class SpaceRenderer:
             # Update with any remaining kwargs (now that the dangerous ones are removed)
             self.draw_space_kwargs.update(kwargs)
 
+        if self.backend == "matplotlib":
+            # Artists keep the data they were drawn with, so draw everything again.
+            # Altair charts are already rebuilt from the model by canvas.
+            self.backend_renderer.clear()
+            self.space_mesh = self.agent_mesh = self.property_layer_mesh = None
+
         if self.space_mesh is None:
             self.draw_structure()
-        if self.agent_mesh is None and self.agent_portrayal is not None:
-            self.draw_agents()
+        # Before the agents: a colorbar makes the axes smaller, and with them the cells
         if (
             self.property_layer_mesh is None
             and self.property_layer_portrayal is not None
         ):
             self.draw_property_layer()
+        if self.agent_mesh is None and self.agent_portrayal is not None:
+            self.draw_agents()
 
         return self
 
@@ -421,16 +511,14 @@ class SpaceRenderer:
             # the legend already part of it, so there is no separate colorbar.
             prop_layers = self.property_layer_mesh if self.property_layer_mesh else None
 
-            if self.space_mesh:
+            if self._structure_enabled:
                 structure = self.draw_structure()
             if self.agent_portrayal is not None:
                 agents = self.draw_agents()
-            if self.property_layer_mesh:
+            if self.property_layer_portrayal is not None:
                 prop_layers = self.draw_property_layer()
 
-            spatial_charts_list = [
-                chart for chart in [structure, prop_layers, agents] if chart
-            ]
+            spatial_charts_list = self._stack_charts(structure, prop_layers, agents)
 
             final_chart = None
             if spatial_charts_list:
@@ -467,6 +555,9 @@ class SpaceRenderer:
 
         Args:
             func (Callable | None): Function to apply post-processing to the canvas.
-                Should accept the canvas object as its first argument.
+                With the Matplotlib backend, the callable receives an Axes
+                object and modifies it in place; its return value is ignored.
+                With the Altair backend, the callable receives a chart and
+                must return the resulting chart.
         """
         self.post_process_func = func

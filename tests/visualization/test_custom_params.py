@@ -156,17 +156,17 @@ def test_app_with_dict_params(monkeypatch):
     app = importlib.import_module(APP)
 
     assert solara_viz.UserInputs is custom_params.CustomUserInputs
-    assert app.model.grid.dimensions == (10, 10)
+    assert list(app.model.grid.dimensions) == [10, 10]
 
     # Without arguments the scenario class defaults are used
-    assert app.BoltzmannWealthWithDictParams().grid.dimensions == (10, 10)
+    assert list(app.BoltzmannWealthWithDictParams().grid.dimensions) == [10, 10]
 
     # Custom grid dimensions flow through the scenario into the grid
     scenario = app.DictParamsScenario(
         n=5, grid_dimensions={"width": 6, "height": 7}, rng=1
     )
     model = app.BoltzmannWealthWithDictParams(scenario=scenario)
-    assert model.grid.dimensions == (6, 7)
+    assert list(model.grid.dimensions) == [6, 7]
     assert len(model.agents) == 5
     assert model.scenario is scenario
 

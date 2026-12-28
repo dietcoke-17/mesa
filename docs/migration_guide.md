@@ -4,9 +4,147 @@ This guide contains breaking changes between major Mesa versions and how to reso
 Non-breaking changes aren't included, for those see our [Release history](https://github.com/mesa/mesa/releases).
 
 ## Mesa 4.0.0
-Mesa 4.0 completes the deprecation cycles announced across Mesa 3.x by removing the underlying APIs outright: [Simulator classes](#simulator-classes-removed) for the event-scheduling approach, [`seed`](#seed-parameter-removed) for `rng`, [`model.steps`](#model-steps-removed) for `model.time`, [`batch_run`](#batch-run-removed) for `Scenario`-based sweeps, [`mesa.space`](#mesa-space-removed) for `mesa.discrete_space`, and [`PropertyLayer`](#propertylayer-and-haspropertylayers-removed) for direct grid/cell exposure. None of these emit a `DeprecationWarning` on 4.0 — code still using them fails immediately with an `ImportError`, `ModuleNotFoundError`, or `TypeError`. If you're upgrading from a 3.x release, run your test suite there first with `-W error::DeprecationWarning` and resolve every warning before moving to 4.0.
+Mesa 4.0 removes several APIs from Mesa 3.x: [Simulator classes](#simulator-classes-removed) for the event-scheduling approach, [`seed`](#seed-parameter-removed) for `rng`, [`model.steps`](#model-steps-removed) for `model.time`, [`batch_run`](#batch-run-removed) for `Scenario`-based sweeps, [`mesa.space`](#mesa-space-removed) for `mesa.discrete_space`, and [`PropertyLayer`](#propertylayer-and-haspropertylayers-removed) for direct grid/cell exposure. Code still using them fails on 4.0, usually with an `ImportError`, `ModuleNotFoundError`, or `TypeError`. If you're upgrading from a 3.x release, run your test suite there first with `-W error::FutureWarning` and resolve every warning before moving to 4.0. In Mesa 3.5, of the APIs listed here only the Simulator classes and `seed` give that warning, so check your code for the others.
 
-Install the 4.0 pre-release with `pip install -U --pre "mesa[rec]"` — plain `pip install -U "mesa[rec]"` (no `--pre`) resolves to the latest stable release instead, which is still Mesa 3.5.1 .
+Install the 4.0 pre-release with `pip install -U --pre "mesa[rec]"` — plain `pip install -U "mesa[rec]"` (no `--pre`) resolves to the latest stable release instead, which is still Mesa 3.5.
+
+### Portrayal dictionaries removed
+These ways to style a space give a `FutureWarning` in Mesa 3.5 and are now removed:
+
+- Returning a dictionary from an agent portrayal function. Return an `AgentPortrayalStyle`.
+- Passing a dictionary to `setup_property_layer`. Pass a `PropertyLayerStyle`, or a function that gets the name of a layer and returns a `PropertyLayerStyle`, or `None` to leave that layer out.
+- Passing a portrayal to `draw_agents` or `draw_property_layer`. Use `setup_agents` and `setup_property_layer` first.
+
+```python
+# Old
+def agent_portrayal(agent):
+    return {"color": "red", "size": 30}
+
+renderer.draw_agents(agent_portrayal)
+renderer.draw_property_layer({"sugar": {"colormap": "viridis", "colorbar": False}})
+
+# New
+def agent_portrayal(agent):
+    return AgentPortrayalStyle(color="red", size=30)
+
+def property_layer_portrayal(layer):
+    if layer == "sugar":
+        return PropertyLayerStyle(colormap="viridis", colorbar=False)
+
+renderer.setup_agents(agent_portrayal).draw_agents()
+renderer.setup_property_layer(property_layer_portrayal).draw_property_layer()
+```
+
+- Ref: [PR #3144](https://github.com/mesa/mesa/pull/3144) (deprecation)
+
+### `make_plot_measure` removed
+
+It was renamed to `make_plot_component` in Mesa 3.0, and gives a `FutureWarning` in Mesa 3.5:
+
+```python
+# Old
+from mesa.visualization.components.matplotlib_components import make_plot_measure
+
+# New
+from mesa.visualization import make_plot_component
+```
+
+- Ref: [PR #2446](https://github.com/mesa/mesa/pull/2446) (deprecation)
+
+### Grid movement directions follow the physical x/y axes
+
+`Grid2DMovingAgent` and `HexGridMovingAgent` now use direction names that agree
+with the physical positions of cells: x increases to the east (right), and y
+increases to the north (up). Previously, `Grid2DMovingAgent` treated the first
+coordinate as the vertical axis and the second as the horizontal axis, while its
+vertical signs also disagreed with the visualization. The hex-grid diagonal
+directions and their north/south aliases had the opposite vertical orientation.
+
+This changes the destination of existing calls to `move()` and can change
+simulation results. For `Grid2DMovingAgent`, the new offsets are:
+
+| Direction aliases | Old offset | New offset |
+| --- | --- | --- |
+| north, n, up | `(-1, 0)` | `(0, 1)` |
+| south, s, down | `(1, 0)` | `(0, -1)` |
+| east, e, right | `(0, 1)` | `(1, 0)` |
+| west, w, left | `(0, -1)` | `(-1, 0)` |
+| northeast, ne, upright | `(-1, 1)` | `(1, 1)` |
+| northwest, nw, upleft | `(-1, -1)` | `(-1, 1)` |
+| southeast, se, downright | `(1, 1)` | `(1, -1)` |
+| southwest, sw, downleft | `(1, -1)` | `(-1, -1)` |
+
+For example, code that used `move("north")` now moves toward increasing y. To
+retain the old displacement, use the old relative offset explicitly:
+
+```python
+# Old Grid2DMovingAgent behavior: north changed the first coordinate by -1
+agent.move_relative((-1, 0))
+
+# New physical direction
+agent.move("north")  # equivalent to move_relative((0, 1))
+```
+
+For `HexGridMovingAgent`, east and west are unchanged. The diagonal offsets and
+north/south aliases are reflected vertically in both row-parity maps:
+
+| Row parity | Direction aliases | Old offset | New offset |
+| --- | --- | --- | --- |
+| Even | northwest, nw, north, n | `(0, -1)` | `(0, 1)` |
+| Even | northeast, ne | `(1, -1)` | `(1, 1)` |
+| Even | southwest, sw, south, s | `(0, 1)` | `(0, -1)` |
+| Even | southeast, se | `(1, 1)` | `(1, -1)` |
+| Odd | northwest, nw, north, n | `(-1, -1)` | `(-1, 1)` |
+| Odd | northeast, ne | `(0, -1)` | `(0, 1)` |
+| Odd | southwest, sw, south, s | `(-1, 1)` | `(-1, -1)` |
+| Odd | southeast, se | `(0, 1)` | `(0, -1)` |
+
+The `north`/`n` alias continues to select the northwest neighbor and the
+`south`/`s` alias the southwest neighbor; their physical vertical directions
+now match the names.
+
+- Ref: [Issue #4476](https://github.com/mesa/mesa/issues/4476), [PR #4672](https://github.com/mesa/mesa/pull/4672)
+
+### `ContinuousSpaceAgent` takes `model` first and requires a `position`
+`ContinuousSpaceAgent` now takes `(model, space)` instead of `(space, model)`, so `model` comes first as in every other agent class and `create_agents` works.
+
+A new `ContinuousSpaceAgent` used to start with an uninitialized position, or with the position of an agent that was removed earlier, until you set it. It could be returned as a neighbor before it was placed. `position` is now a required keyword-only argument, so an agent has a valid position from the moment it exists. The position is checked (shape, bounds, torus wrapping) before the agent is added to the model or the space, so an invalid position raises and leaves no agent and no row behind.
+
+Subclasses must pass `position` to `super().__init__`, and code that created an agent and then set `agent.position` must pass it at creation.
+
+```python
+# Old
+agent = MyAgent(space, model)
+agent.position = (1.0, 2.0)
+
+class MyAgent(ContinuousSpaceAgent):
+    def __init__(self, space, model):
+        super().__init__(space, model)
+
+# New
+agent = MyAgent(model, space, position=(1.0, 2.0))
+
+class MyAgent(ContinuousSpaceAgent):
+    def __init__(self, model, space, position):
+        super().__init__(model, space, position=position)
+```
+
+- Ref: [Issue #4390](https://github.com/mesa/mesa/issues/4390), [PR #4393](https://github.com/mesa/mesa/pull/4393), [Issue #5007](https://github.com/mesa/mesa/issues/5007), [PR #5017](https://github.com/mesa/mesa/pull/5017)
+
+### `ContinuousSpaceAgent.position` is a copy
+Reading `agent.position` now gives a copy. It used to be part of the array of the space, so changing one coordinate moved the agent, without a check on the bounds. **Now that does nothing, and gives no error.** Assign a position to move the agent. `agent.position += step` still works.
+
+```python
+# Old
+agent.position[0] += 1
+
+# New
+agent.position += (1, 0)
+```
+
+A position that you saved also doesn't follow the agent anymore. Read `agent.position` again when you need it.
+
+- Ref: [PR #4258](https://github.com/mesa/mesa/pull/4258)
 
 ### Agent tooltip columns and post-processing
 
@@ -32,6 +170,88 @@ encodings created by Mesa already do this. Different tooltip keys must have
 distinct string labels: keys such as `1` and `"1"` in the same chart raise
 `ValueError` rather than silently replacing one another.
 
+### A model draws from a copy of the generator it is given
+`model.rng` is now a copy of the NumPy `Generator` passed as `rng` or in a `Scenario`, so running a model no longer advances that generator. Models given the same generator, or the same `Scenario`, now get the same draws instead of sharing one stream, and running a scenario twice gives the same results. For different streams, give each model its own seed or a generator from `generator.spawn()`.
+
+```python
+generator = np.random.default_rng(42)
+
+# Old
+Model(rng=generator).rng.random() == Model(rng=generator).rng.random()  # False
+
+# New
+Model(rng=generator).rng.random() == Model(rng=generator).rng.random()  # True
+first, second = generator.spawn(2)
+Model(rng=first).rng.random() == Model(rng=second).rng.random()  # False
+```
+
+Replications created in a loop from one generator are now all the same run, and nothing warns about it. Give each replication its own generator from `rng.spawn()`.
+
+```python
+rng = np.random.default_rng(42)
+
+# Old: ten different runs
+models = [Model(rng=rng) for _ in range(10)]
+
+# New: the loop above gives ten identical runs, so spawn one generator per run
+models = [Model(rng=child) for child in rng.spawn(10)]
+```
+
+- Ref: [PR #4772](https://github.com/mesa/mesa/pull/4772)
+
+### `model.random` is seeded from 128 bits
+`model.random` used to be seeded from 32 bits of the model's seed, so two different seeds could give the same `model.random` stream, for example 14375 and 53572. It is now seeded from 128 bits. A model that draws from `model.random` gives different results for the same seed than in earlier versions. Draws from `model.rng` don't change.
+
+```python
+# Old
+Model(rng=14375).random.random() == Model(rng=53572).random.random()  # True
+
+# New
+Model(rng=14375).random.random() == Model(rng=53572).random.random()  # False
+```
+
+- Ref: [Issue #4920](https://github.com/mesa/mesa/issues/4920)
+
+### Subclasses of `Scenario` are dataclasses
+Python's rules for dataclasses now decide what is a parameter of a `Scenario` subclass. You don't add the `@dataclass` decorator yourself. Several mistakes that went unnoticed before now raise an error:
+
+- A class with parameters only accepts those, so a wrong name raises a `TypeError`. `Scenario(rng=42, density=0.8)` still accepts any parameter.
+- A parameter without a default has to be given.
+- A list, dictionary, set or NumPy array can't be a default, because all scenarios would share it. Use `dataclasses.field(default_factory=...)` instead.
+- `seed` isn't accepted as a parameter, because it didn't seed anything. Use `rng`. A class can't use `rng`, `scenario_id`, `replication_id` or `seed_sequence` as the name of an attribute either.
+
+An attribute without a type hint isn't a parameter and gives a warning. A constant that is marked as `ClassVar` is no longer saved as a parameter.
+
+```python
+# Old
+class City(Scenario):
+    people: int = 10
+    max_tax: float = 1.0  # a constant, but saved as a parameter
+    roads: list = []      # shared by all scenarios
+
+City(rng=42, persons=20)  # no error, and people is still 10
+
+# New
+class City(Scenario):
+    people: int = 10
+    max_tax: ClassVar[float] = 1.0
+    roads: list = field(default_factory=list)
+
+    @property
+    def households(self):
+        return self.people / 2
+
+    def __post_init__(self):
+        if self.people < 1:
+            raise ValueError("people must be positive")
+
+City(rng=42, persons=20)  # TypeError: City has no parameter 'persons'
+```
+
+`__post_init__` is new. It can check the values, but it can't set them, because the scenario is already frozen. Use a `property` for a value that follows from the parameters.
+
+- Ref: [PR #5255](https://github.com/mesa/mesa/pull/5255)
+
 ### `EventGenerator`: `stop()` and `start()` removed, `cancel()` added
 Recurring events follow the same lifecycle words as events and actions: `cancel()` ends a generator for good, `pause()` holds it and `resume()` continues it. `stop()` used to look final but could be restarted with `start()`; it is removed. `start()` is private: the model starts every generator it creates in `schedule_recurring()`. A fresh run is a new generator.
 
@@ -49,8 +269,9 @@ gen = EventGenerator(model, func, Schedule(interval=5.0)).start()
 
 # New
 gen = model.schedule_recurring(func, Schedule(interval=5.0))
-gen.cancel()                # final
-gen.pause(); gen.resume()   # continue later, at now + interval
+gen.pause()
+gen.resume()  # continue later, at now + interval
+gen.cancel()  # final
 ```
 
 - Ref: [Discussion #4120](https://github.com/mesa/mesa/discussions/4120)
@@ -76,10 +297,51 @@ except SpaceException:
 
 - Ref: [PR #4032](https://github.com/mesa/mesa/pull/4032)
 
-### Grids don't add or remove cells
-`add_cell` and `remove_cell` on `OrthogonalMooreGrid`, `OrthogonalVonNeumannGrid` and `HexGrid` now raise a `TypeError`. A grid assumes a fixed set of cells, and after `remove_cell` its random cell selection could still return the removed cell. Use a `Network` or `VoronoiGrid` if you need to add or remove cells.
+% The warnings of Mesa 3.5 link to the old title of this section
+(grids-don-t-add-or-remove-cells)=
+### Only a `Network` can add and remove cells
+`add_cell` and `remove_cell` are now methods of `Network` only. A grid has a fixed set of cells, and after `remove_cell` its random cell selection could still return the removed cell. A cell that was added to a `VoronoiGrid` had no polygon and no neighbors, and after removing a cell the polygons of the others left a hole. Make a new `VoronoiGrid` with other centroids instead.
 
-- Ref: [PR #4107](https://github.com/mesa/mesa/pull/4107)
+`network.add_cell` now raises if the cell has no position, if it isn't of the cell class of the network, or if the network already has a cell for that node. A cell without a position couldn't be drawn, and `find_nearest_cell` never found it. The cell gets the capacity and the random number generator of the network if it has none. `add_connection` raises if one of the cells isn't in the space.
+
+```python
+# Old
+network.add_cell(Cell("new", capacity=5, random=model.random))
+
+# New
+network.add_cell(NetworkCell("new", position=(0.5, 1.0)))
+```
+
+- Ref: [PR #4107](https://github.com/mesa/mesa/pull/4107), [Issue #4319](https://github.com/mesa/mesa/issues/4319)
+
+### Cell capacity must be an integer
+The `capacity` of `OrthogonalMooreGrid`, `OrthogonalVonNeumannGrid`, `HexGrid`, `Network` and `VoronoiGrid` must now be a Python or NumPy integer, or `None` for no limit. A float raises a `TypeError`, and a negative capacity raises a `ValueError`. A capacity counts agents, so a fraction has no meaning, and `None` is the one way to say there is no limit.
+
+This also applies to a capacity function passed to `VoronoiGrid`, which computes each cell's capacity from its area. It must return an integer or `None`, so a function such as `lambda area: area // 10` now has to convert its result, for example `lambda area: int(area // 10)`.
+
+```python
+# Old
+grid = OrthogonalMooreGrid((10, 10), capacity=math.inf, random=model.random)
+
+# New
+grid = OrthogonalMooreGrid((10, 10), capacity=None, random=model.random)
+```
+
+- Ref: [PR #4405](https://github.com/mesa/mesa/pull/4405)
+
+### `Cell.position` is read-only
+`cell.position` can no longer be assigned, and the array it returns can't be changed in place, on every space. A space also stores its cells' positions in its KD-tree, so moving a cell left `find_nearest_cell` working from the old position. To get a position based on a cell's position, make a new array.
+
+```python
+# Old
+target = cell.position
+target += step
+
+# New
+target = cell.position + step
+```
+
+- Ref: [PR #4604](https://github.com/mesa/mesa/pull/4604)
 
 ### Grid cell positions are cell centers
 `Cell.position` of a cell in an `OrthogonalMooreGrid` or `OrthogonalVonNeumannGrid` is now the center of the cell instead of its corner. Cell `(5, 5)` used to report `[5., 5.]` and now reports `[5.5, 5.5]`. This matches `HexGrid` and `VoronoiGrid`, which always reported centers, and it puts the position strictly inside the cell, so that `grid.find_nearest_cell(cell.position)` returns the same cell at any cell size. `cell.coordinate` is unchanged, and the position array of a grid cell can no longer be modified in place.
@@ -93,22 +355,75 @@ x, y = cell.coordinate  # 5, 5: the index
 x, y = cell.position  # 5.5, 5.5: the center of the cell
 ```
 
-Grids also take two new arguments, `cell_size` and `origin`, that place them in the same coordinates as other spaces. A 50 by 50 grid with `cell_size=2.0` covers the same area as a `ContinuousSpace` of 100 by 100.
+Grids also take two new arguments, `cell_size` and `origin`, that place them in the same coordinates as other spaces. A 50 by 50 grid with `cell_size=2.0` covers the same area as a `ContinuousSpace` of 100 by 100. The visualization still draws orthogonal grids in cell coordinates, so a portrayal on one of those grids positions agents by `cell.coordinate`, not `cell.position`. To give a grid the bounds and the torus of a `ContinuousSpace`, use `OrthogonalMooreGrid.covering(space, cell_size=2)`.
 
 - Ref: [Discussion #2585](https://github.com/mesa/mesa/discussions/2585)
 
-### `VoronoiGrid` uses scipy and clips cells to bounds
-`VoronoiGrid` now builds its triangulation with `scipy.spatial.Delaunay` instead of a vendored implementation. Neighbours along the hull that used to be missed are now connected, and the order of `cell.connections` changes, so seeded runs give different results. Cells on the hull used to reach far past the centroids, with areas in the millions. Their polygons are now clipped to the new `bounds` argument, which defaults to the bounding box of the centroids. The `Delaunay` class and the `triangulation`, `voronoi_coordinates` and `regions` attributes are removed; use `cell.properties["polygon"]` instead.
+### Cell connections are keyed by coordinate
+`Cell.connections` is now keyed by the coordinate of the neighboring cell in every space. Grids used to key it by the offset to the neighbor, so the same lookup now returns a different cell, without an error. On a 3 by 3 grid, `grid[1, 1].connections[(0, 1)]` used to be the cell at `(1, 2)`, one step away in the direction `(0, 1)`, and is now the cell at `(0, 1)`. Because the keys are coordinates, `add_connection` can no longer overwrite an existing neighbor that happened to share a key.
+
+On a grid, use the new `Cell.directions` for the old lookup by offset. It maps each offset to the neighbor in that direction, including across the edge of a torus. Cells outside a grid have no directions, so `directions` raises an `AttributeError` for them.
 
 ```python
 # Old
-grid = VoronoiGrid(centroids, capacity=round_float)  # huge capacity on the hull
+neighbor = cell.connections[(0, 1)]  # the neighbor in direction (0, 1)
+
+# New
+neighbor = cell.directions[(0, 1)]  # the neighbor in direction (0, 1)
+neighbor = cell.connections[(1, 2)]  # the neighbor at coordinate (1, 2)
+```
+
+Two related changes:
+
+- `Cell.connect` no longer takes a `key` argument. A connection is always keyed by the coordinate of the other cell.
+- `CellAgent.move_relative` uses `directions`, so it only works for agents in a grid. In a `Network` or `VoronoiGrid` it now raises a `TypeError`. Move the agent with `agent.cell = ...` instead.
+
+- Ref: [PR #4361](https://github.com/mesa/mesa/pull/4361)
+
+### Every discrete space has its own cell class
+The cells of a grid are now of the class `GridCell`, those of a network of the class `NetworkCell`, and those of a Voronoi grid of the class `VoronoiCell`. `Cell` holds what they have in common. A cell class of your own has to be a subclass of the one for your space. Any other class raises a `TypeError`.
+
+```python
+# Old
+class Station(Cell): ...
+
+network = Network(graph, cell_klass=Station, random=model.random)
+
+# New
+class Station(NetworkCell): ...
+
+network = Network(graph, cell_klass=Station, random=model.random)
+```
+
+`Cell.properties` is removed. Only `VoronoiGrid` used it, and its cells now have the attributes `polygon` and `area`. If you kept values of your own in `properties`, use a property layer, or a cell class with an extra attribute.
+
+```python
+# Old
+area = cell.properties["area"]
+cell.properties["temperature"] = 20
+
+# New
+area = cell.area
+grid.create_property_layer("temperature")
+cell.temperature = 20
+```
+
+- Ref: [Issue #4319](https://github.com/mesa/mesa/issues/4319)
+
+### `VoronoiGrid` uses scipy and clips cells to bounds
+`VoronoiGrid` now builds its triangulation with `scipy.spatial.Delaunay` instead of a vendored implementation. Neighbours along the hull that used to be missed are now connected, and the order of `cell.connections` changes, so seeded runs give different results. Cells on the hull used to reach far past the centroids, with areas in the millions. Their polygons are now clipped to the new `bounds` argument, which defaults to the bounding box of the centroids. The `Delaunay` class and the `triangulation`, `voronoi_coordinates` and `regions` attributes are removed; use `cell.polygon` instead.
+
+```python
+# Old
+grid = VoronoiGrid(centroids, capacity_function=round_float)  # huge capacity on the hull
 
 # New
 grid = VoronoiGrid(centroids, capacity=round_float, bounds=[[0, 100], [0, 100]])
 ```
 
-- Ref: [PR #4219](https://github.com/mesa/mesa/pull/4219)
+The `capacity_function` argument is removed; pass the function as `capacity`. It used to default to `round_float`, so `VoronoiGrid(centroids)` gave each cell a capacity based on its area. Now the cells have no limit unless you pass a `capacity`.
+
+- Ref: [PR #3544](https://github.com/mesa/mesa/pull/3544), [PR #4219](https://github.com/mesa/mesa/pull/4219)
 
 ### Experimental meta-agents API reworked
 
@@ -137,7 +452,7 @@ model.meta_agents.members_of("Team")
 
 ```python
 # Old
-from mesa.experimental.meta_agents import find_combinations
+from mesa.experimental.meta_agents.meta_agent import find_combinations
 
 combinations = find_combinations(model, agents, size=2, evaluation_func=score)
 
@@ -146,8 +461,6 @@ combinations = model.meta_agents.find_combinations(
     agents, size=2, evaluation_func=score
 )
 ```
-
-The warehouse example in [mesa-examples](https://github.com/mesa/mesa-examples) still uses the old factory and needs a matching update.
 
 ### Simulator classes removed
 The experimental `Simulator`, `ABMSimulator`, and `DEVSimulator` classes, and the `mesa.experimental.devs` package that contained them, have been removed outright. They were deprecated in Mesa 3.5.0 (see "Event scheduling and time advancement" under the Mesa 3.5.0 section below) in favor of scheduling methods defined directly on `Model`. The lower-level primitives they were built on — `Event`, `EventGenerator`, `EventList`, `Priority`, `Schedule` — are unaffected and still live in the stable `mesa.time` module.
@@ -178,7 +491,7 @@ model.schedule_event(model.on_event, at=10.5)
 model.run_for(50)
 ```
 
-`simulator.time` becomes `model.time`; a simulator-scheduled recurring event becomes `model.schedule_recurring(function, schedule)`. Note that `schedule_event`'s callback must be a bound method (or another object that supports weak references) — a bare lambda raises `ValueError`, since the event system only holds a weak reference to it and needs somewhere durable to hold the strong one.
+`simulator.time` becomes `model.time`; a simulator-scheduled recurring event becomes `model.schedule_recurring(function, schedule)`. Note that `schedule_event`'s callback must be a bound method (or another object that supports weak references) — a bare lambda raises `ValueError`, since the event system only holds a weak reference to it and needs somewhere durable to hold the strong one. To pass arguments to the callback, `schedule_event` and `schedule_recurring` take `function_args` and `function_kwargs`, which the event passes on when it runs. For example `model.schedule_event(model.on_event, at=10.5, function_args=[agent])` passes `agent` to `on_event`.
 
 - Ref: Deprecated in [PR #3277](https://github.com/mesa/mesa/pull/3277), removed in [PR #3530](https://github.com/mesa/mesa/pull/3530), tracked in [Issue #3132](https://github.com/mesa/mesa/issues/3132)
 
@@ -195,6 +508,21 @@ model = MyModel(rng=42)
 
 - Ref: [PR #3318](https://github.com/mesa/mesa/pull/3318)
 
+### `Model.reset_rng()` and `Model.reset_randomizer()` removed
+To repeat a run, create a new model with the same `rng`. To reseed a model during a run, set its generators directly.
+
+```python
+# Old
+model.reset_rng(42)
+model.reset_randomizer(42)
+
+# New
+model.rng = np.random.default_rng(42)
+model.random.seed(42)
+```
+
+- Ref: [PR #3318](https://github.com/mesa/mesa/pull/3318), [PR #3493](https://github.com/mesa/mesa/pull/3493)
+
 ### `model.steps` removed
 The integer step counter is gone in favor of the time-centric model. Use `model.time`, which Mesa now advances directly.
 
@@ -209,6 +537,157 @@ if model.time >= 100:
 ```
 
 - Ref: [PR #3328](https://github.com/mesa/mesa/pull/3328)
+
+### `model.time` can't be set
+Assigning to `model.time` now raises an `AttributeError`. It moved the clock, but not the step schedule or any other scheduled event. A model that set its start time to 100 therefore first ran 100 steps at the times before that, and a model that set its time back to 0 ran no steps at all.
+
+Time now only moves when the model runs. If your model keeps its own time, for example with `self.time += 1` in `step()`, use another name for it, such as `self.hours`. If your model starts at another moment, such as a year, keep that in an attribute of your own. To start over, create a new model.
+
+A model class can't define its own `time` either, for example as a property that returns a date. This raises a `TypeError` when the class is created. Use another name instead.
+
+```python
+# Old
+class MyModel(Model):
+    def __init__(self):
+        super().__init__()
+        self.time = 2020
+
+# New
+class MyModel(Model):
+    def __init__(self):
+        super().__init__()
+        self.start_year = 2020
+
+    @property
+    def year(self):
+        return self.start_year + self.time
+```
+
+- Ref: [Issue #4879](https://github.com/mesa/mesa/issues/4879)
+
+### Calling `model.step()` raises an error
+`step()` now only says what happens in a step. To advance the model, use `run_for()` or `run_until()`. Calling `model.step()` from your own loop raises a `RuntimeError`.
+
+```python
+# Old
+for _ in range(100):
+    model.step()
+
+# New
+model.run_for(100)
+```
+
+If you do something between the steps, use `model.run_for(1)` in the loop. Defining `step()` in your model doesn't change, and neither does calling `super().step()` in it.
+
+While the model runs, `step()` is now an ordinary method. An event can call it, for example with `self.schedule_event(self.step, at=1.5)` for an extra step.
+
+- Ref: [Discussion #4977](https://github.com/mesa/mesa/discussions/4977)
+
+### `model.data_registry` is now `model.states`
+The experimental data collection has new names. `model.data_registry` is now `model.states`, and `track_model` no longer takes the model. `DataRecorder` is now `Recorder`, `JSONDataRecorder` is `JSONRecorder`, and so on. You now start a recording with `recorder.record`. It returns a dataset, and that is where you get the data from.
+
+```python
+# Old
+recorder = DataRecorder(model)
+model.data_registry.track_agents(model.agents, "agent_data", "wealth").record(recorder)
+model.data_registry.track_model(model, "model_data", "gini").record(
+    recorder, configuration=DatasetConfig(start_time=4, interval=2)
+)
+...
+recorder.get_table_dataframe("model_data")
+
+# New
+recorder = Recorder(model)
+agent_data = recorder.record(
+    model.states.track_agents(model.agents, "agent_data", "wealth")
+)
+model_data = recorder.record(
+    model.states.track_model("model_data", "gini"), start_time=4, interval=2
+)
+...
+model_data.to_pandas()
+```
+
+`JSONRecorder`, `ParquetRecorder` and `SQLRecorder` now raise if there is already a file or table for a dataset, so you can't lose the data of an earlier run by accident. Use `if_exists="replace"` to replace it, as before.
+
+- Ref: [PR #5168](https://github.com/mesa/mesa/pull/5168)
+
+### `model.states` is used by Mesa
+Your model can't have an attribute `states` of its own anymore. Assigning to `self.states` raises an `AttributeError`, and a model class that defines its own `states` raises a `TypeError`. If your model keeps states of its own, use another name for them.
+
+```python
+# Old
+self.states = ["susceptible", "infected", "recovered"]
+
+# New
+self.agent_states = ["susceptible", "infected", "recovered"]
+```
+
+- Ref: [PR #5168](https://github.com/mesa/mesa/pull/5168)
+
+### `model.running` and `Model.run_model()` replaced by `stop()`
+If your model ended its own run by setting `self.running = False`, call `self.stop()` instead. Setting `self.running = False` or reading `model.running` now raises an `AttributeError`. Setting it to `True` does nothing, so you can remove that line.
+
+```python
+# Old
+def step(self):
+    ...
+    if self.done:
+        self.running = False
+
+# New
+def step(self):
+    ...
+    if self.done:
+        self.stop()
+```
+
+To run until the model stops itself, replace `model.run_model()` or the old step loop with a loop that checks `model.stopped`.
+
+```python
+# Old
+while model.running:
+    model.step()
+
+# New
+while not model.stopped:
+    model.run_for(1)
+```
+
+If you also want a time limit, run for up to 100 time units and end the run even if the model hasn't stopped itself.
+
+```python
+model.run_for(100)
+model.stop()
+```
+
+Calling `stop()` during an event lets that event finish and skips all remaining events, including those at the same time. Calling `stop()` again is harmless. After the run ends, you can still inspect the model, but `run_for()` and `run_until()` raise `RuntimeError`. Scheduling an event or starting an action raises as well, since it would never run.
+
+Reaching the time limit of `run_for()` or `run_until()` pauses the run. Only `stop()` sends `RUN_ENDED`, so call it when you're finished to record the final state if it's due under the recording policy.
+
+- Ref: [PR #4905](https://github.com/mesa/mesa/pull/4905)
+
+### A running model can't be run again
+Calling `run_for()`, `run_until()` or `step()` on a model that is already running now raises a `RuntimeError`. This happens when you call them in `step()` itself, in a method of an agent, in a scheduled event, or in a handler of a signal. The two runs used to share one event list and one clock, so events could run late or not at all, and time could go backwards.
+
+To let something happen later, schedule an event instead.
+
+```python
+# Old
+class MyModel(Model):
+    def step(self):
+        self.start_treatment()
+        self.run_for(2)
+        self.end_treatment()
+
+# New
+class MyModel(Model):
+    def step(self):
+        self.start_treatment()
+        self.schedule_event(self.end_treatment, after=2)
+```
+
+- Ref: [PR #5029](https://github.com/mesa/mesa/pull/5029)
 
 ### Any sized sequence is spread across agents
 `create_agents()` and `AgentSet.set()` used to spread only `list`, `tuple`, `numpy.ndarray` and `pandas.Series`, and broadcast everything else as one shared value. Any sized, ordered sequence is now spread, which adds `range`, `collections.deque`, `array.array` and `pandas.Index`. The length check applies to all of them, so a mismatch raises instead of silently broadcasting.
@@ -249,7 +728,30 @@ config = RunConfiguration(MyModel, until=100)
 store = run_scenarios(scenarios, config)
 ```
 
-See the [`mesa.experimental.scenarios`](apis/experimental) API docs before porting a large sweep — `Store` supports distributed execution and partial-failure handling that `batch_run` didn't have. When persisting to disk with `DiskStore`, use a `ProcessPoolExecutor` or run sequentially: thread-backed executors (`ThreadPoolExecutor`) can silently corrupt the output.
+A run that fails doesn't stop the sweep. You get a warning at the end, and `store.failed()` tells you what went wrong. Use `max_failures` to stop earlier, after a number of failed runs or a fraction of all runs. `run_scenarios` then raises a `TooManyFailuresException` and doesn't return its store. Create the store yourself if you want to keep the results in that case, or when you interrupt a sweep.
+
+```python
+from mesa.experimental.scenarios import InMemoryStore, TooManyFailuresException
+
+store = InMemoryStore()
+try:
+    run_scenarios(scenarios, config, store=store, max_failures=3)
+except TooManyFailuresException:
+    print(store.failed())
+```
+
+Use `resume_scenarios` to continue a sweep that stopped early. It does the runs that are missing, and also repeats runs that failed because the executor broke or because their results couldn't be written. Use `retry` to choose which failures are repeated. You get a warning if runs that failed before were not repeated. The configuration has to be the same as before.
+
+```python
+from mesa.experimental.scenarios import DiskStore, FailureOrigin, resume_scenarios
+
+with DiskStore.from_directory("results", Scenario) as store:
+    resume_scenarios(config, store)
+    # or, after fixing a bug in the model
+    resume_scenarios(config, store, retry=FailureOrigin)
+```
+
+See the [`mesa.experimental.scenarios`](apis/experimental) API docs before porting a large sweep — `Store` supports distributed execution and partial-failure handling that `batch_run` didn't have. When persisting to disk with `DiskStore`, use a `ProcessPoolExecutor` or run sequentially: thread-backed executors (`ThreadPoolExecutor`) can silently corrupt the output. On a cluster, pass an `mpi4py.futures.MPIPoolExecutor` (launched e.g. with `mpiexec -n 8 python -m mpi4py.futures script.py`) together with a `DiskStore` whose directory is on a filesystem that every rank can reach; workers write their own output and only small references travel back to rank 0. Pairing an MPI executor with the default in-memory store works but warns, because every outcome is then pickled through MPI to rank 0. Pass `durability="fsync"` to `DiskStore` if node crashes are a concern or the filesystem is NFS-style. Use the store as a context manager (`with DiskStore("results") as store:`), or call `store.close()`, so its files are closed when the sweep is done.
 
 - Ref: [PR #3325](https://github.com/mesa/mesa/pull/3325), background in [Issue #3134](https://github.com/mesa/mesa/issues/3134)
 
@@ -265,8 +767,46 @@ grid = SingleGrid(width, height, torus=True)
 # New
 from mesa.discrete_space import OrthogonalMooreGrid
 
-grid = OrthogonalMooreGrid((width, height), torus=True, random=model.random)
+grid = OrthogonalMooreGrid((width, height), torus=True, capacity=1, random=model.random)
 ```
+
+Set `capacity=1` to preserve the single-agent-per-cell constraint of
+`SingleGrid`. By default, `OrthogonalMooreGrid` has unlimited cell
+capacity (`capacity=None`), like `MultiGrid`.
+
+Agents on a grid or network subclass `CellAgent`. Setting `cell` on a plain `Agent` doesn't raise, but doesn't place it either. An agent moves by setting its `cell`, and you ask a cell for its neighborhood:
+
+```python
+# Old
+class Walker(Agent):
+    def step(self):
+        options = self.model.grid.get_neighborhood(self.pos, moore=True)
+        self.model.grid.move_agent(self, self.random.choice(options))
+
+# New
+class Walker(CellAgent):
+    def step(self):
+        self.cell = self.cell.neighborhood.select_random_cell()
+```
+
+| Old | New |
+| --- | --- |
+| `agent.pos` | `agent.cell.coordinate` |
+| `grid.place_agent(agent, pos)`, `grid.move_agent(agent, pos)` | `agent.cell = grid[pos]` |
+| `grid.move_to_empty(agent)` | `agent.cell = grid.select_random_empty_cell()` |
+| `grid.remove_agent(agent)` | `agent.cell = None` |
+| `grid.remove_agent(agent)` and `agent.remove()` | `agent.remove()` |
+| `grid.get_neighbors(pos, moore=True, include_center=True, radius=2)` | `grid[pos].get_neighborhood(radius=2, include_center=True).agents` |
+| `grid.get_neighborhood(pos, moore=True, radius=2)` | `grid[pos].get_neighborhood(radius=2)`, which holds cells instead of coordinates |
+| `grid.get_cell_list_contents([pos])` | `grid[pos].agents` |
+| `grid.is_cell_empty(pos)` | `grid[pos].is_empty` |
+| `grid.exists_empty_cells()` | `len(grid.empties) > 0` |
+| `for content, pos in grid.coord_iter()` | `for cell in grid.all_cells`, with `cell.agents` and `cell.coordinate` |
+
+The grid class now decides who is a neighbor, instead of the `moore` argument: use `OrthogonalVonNeumannGrid` where you passed `moore=False`.
+
+`HexSingleGrid` and `HexMultiGrid` become `HexGrid`, but the neighbors change. The old grids shifted every other column, and `HexGrid` shifts every other row, so a cell with the same coordinates has different neighbors. To keep the old neighborhoods, swap x and y: create `HexGrid((height, width))` and use `grid[y, x]`.
+
 Networks migrate the same way — `NetworkGrid` becomes `discrete_space.Network`, and placing an agent becomes assigning its `cell` rather than calling a `place_agent` method:
 
 ```python
@@ -283,10 +823,51 @@ grid = Network(some_networkx_graph, random=model.random)
 agent.cell = grid[node_id]
 ```
 
+`ContinuousSpace` moved to `mesa.experimental.continuous_space` and is still experimental. Agents subclass `ContinuousSpaceAgent`, get their position when they are created, and move by setting it:
+
+```python
+# Old
+from mesa import Agent
+from mesa.space import ContinuousSpace
+
+class Bird(Agent):
+    def step(self):
+        space = self.model.space
+        neighbors = space.get_neighbors(self.pos, radius=5, include_center=False)
+        space.move_agent(self, (self.pos[0] + 1, self.pos[1]))
+
+space = ContinuousSpace(x_max=100, y_max=50, torus=True)
+bird = Bird(model)
+space.place_agent(bird, (10, 20))
+
+# New
+from mesa.experimental.continuous_space import ContinuousSpace, ContinuousSpaceAgent
+
+class Bird(ContinuousSpaceAgent):
+    def step(self):
+        neighbors, distances = self.get_neighbors_in_radius(5)
+        self.position += (1, 0)
+
+space = ContinuousSpace([[0, 100], [0, 50]], torus=True, random=model.random)
+bird = Bird(space=space, model=model, position=(10, 20))
+```
+
+| Old | New |
+| --- | --- |
+| `ContinuousSpace(x_max, y_max, torus, x_min, y_min)` | `ContinuousSpace([[x_min, x_max], [y_min, y_max]], torus=torus, random=model.random)` |
+| `space.get_neighbors(pos, radius)` | `space.get_agents_in_radius(pos, radius)`, which returns the agents and their distances |
+| `space.get_distance(a.pos, b.pos)` | `space.calculate_distances(a.position, [b])`, which returns the distances and the agents |
+| `space.get_heading(a.pos, b.pos)` | `space.calculate_difference_vector(a.position, [b])`, with one row per agent |
+| `space.remove_agent(agent)` | `agent.remove()`, which also removes the agent from the model |
+| `space.torus_adj(pos)` | `space.torus_correct(pos)` |
+| `space.out_of_bounds(pos)` | `not space.in_bounds(np.asarray(pos))`, where the upper bounds now count as inside |
+
+With `include_center=False`, the old space also left out other agents at exactly the same position. `get_neighbors_in_radius` only leaves out the agent itself.
+
 - Ref: [PR #3337](https://github.com/mesa/mesa/pull/3337)
 
 ### `PropertyLayer` and `HasPropertyLayers` removed
-The standalone `PropertyLayer` class and `HasPropertyLayers` mixin are gone. Grids expose property layers directly as NumPy arrays, and cells expose them as attributes.
+The standalone `PropertyLayer` class and `HasPropertyLayers` mixin are gone. Discrete spaces expose property layers directly as NumPy arrays, and cells expose them as attributes.
 
 ```python
 # Old
@@ -301,9 +882,56 @@ grid.create_property_layer("sugar", default_value=0)
 grid.sugar[x, y] = 10  # equivalently: grid.property_layers["sugar"][x, y] = 10
 ```
 
-Reassigning `grid.sugar = new_array` instead of mutating it in place (`grid.sugar[:] = ...`) detaches it from `property_layers` and breaks cell-level access — mutate, don't reassign.
+To make a layer from an array, pass the array to the space. The layer is a copy, like with `PropertyLayer.from_data`.
+
+```python
+# Old
+grid.add_property_layer(PropertyLayer.from_data("sugar", sugar_map))
+
+# New
+grid.add_property_layer("sugar", sugar_map)
+```
+
+To give the cells new values, use `grid.sugar[:] = new_array`. `grid.sugar = new_array` now raises an `AttributeError`, because the cells would keep using the old array.
 
 - Ref: [PR #3340](https://github.com/mesa/mesa/pull/3340), [PR #3432](https://github.com/mesa/mesa/pull/3432)
+
+### `NetworkSpaceDrawer` no longer takes `layout_alg` and `layout_kwargs`
+`NetworkSpaceDrawer` no longer computes a layout. It draws each cell at its `position`, so choose the layout on the network instead. The default layout of `Network` is now `nx.circular_layout` instead of an unseeded spring layout, which also changes `cell.position` and `network.find_nearest_cell`. The example below draws the network as Mesa 3.5 did by default.
+
+```python
+# Old
+drawer = NetworkSpaceDrawer(space, layout_alg=nx.spring_layout, layout_kwargs={"seed": 0})
+
+# New
+space = Network(graph, layout=lambda g: nx.spring_layout(g, seed=0), random=model.random)
+```
+
+- Ref: [PR #3345](https://github.com/mesa/mesa/pull/3345), [PR #3355](https://github.com/mesa/mesa/pull/3355), [#4440](https://github.com/mesa/mesa/issues/4440)
+
+### Grid lines use the same arguments in both backends
+`setup_structure` now takes `color`, `linestyle`, `linewidth` and `alpha` for orthogonal, hexagonal and Voronoi grids with both the `matplotlib` and the `altair` backend. They have Matplotlib's meaning, so `linewidth` is in points. The Altair-only names `grid_color`, `grid_dash`, `grid_width` and `grid_opacity` still work, but give a `FutureWarning`.
+
+```python
+# Old
+renderer.setup_structure(grid_color="black", grid_dash=[6, 2], grid_opacity=0.3)
+
+# New
+renderer.setup_structure(color="black", linestyle="--", alpha=0.3)
+```
+
+### `propertylayer` is now `property_layer` in `SpaceRenderer`
+`setup_propertylayer` and `draw_propertylayer` are renamed to `setup_property_layer` and `draw_property_layer`, and the `propertylayer_portrayal` argument of `render` to `property_layer_portrayal`.
+
+```python
+# Old
+renderer.setup_propertylayer(portrayal).draw_propertylayer()
+
+# New
+renderer.setup_property_layer(portrayal).draw_property_layer()
+```
+
+- Ref: [PR #3340](https://github.com/mesa/mesa/pull/3340)
 
 ### Legacy space drawing API removed
 The space drawing API from before Mesa 3.3 is gone; draw spaces with `SpaceRenderer` instead. This removes `make_space_component`, `make_mpl_space_component`, `make_altair_space`, `SpaceMatplotlib`, `SpaceAltair`, the `make_space_matplotlib` and `make_space_altair` aliases, and the `mesa.visualization.mpl_space_drawing` module (`draw_space` and the per-space helpers such as `draw_orthogonal_grid`). From Mesa 3.5.3, the 3.5 series warns when you use them.
@@ -605,10 +1233,13 @@ With each update, resolve all errors and warnings, before updating to the next o
 
 #### Reserved variables
 Currently, we have reserved the following variables:
-  - Model: `agents`, `current_id`, `random`, `running`, `steps`, `time`.
+  - Model: `agents`, `current_id`, `random`, `steps`, `time`.
   - Agent: `unique_id`, `model`.
 
-You can use (read) any reserved variable, but Mesa may update them automatically and rely on them, so modify/update at your own risk.
+Reserved names are managed by Mesa and should not be used for custom state; this does not make every listed attribute immutable.
+
+- `model.agents` can be read, but assigning to it raises an `AttributeError` (see [AgentSet and `Model.agents`](#agentset-and-modelagents)).
+- Don't add or remove agents through `model.agents`. It is Mesa's own record of the agents; removing an agent from it does not deregister the agent and leaves the model internally inconsistent. Create agents with `Agent(model)` (or your agent subclass) and remove them with `agent.remove()`.
 
 #### Private variables
 Any variables starting with an underscore (`_`) are considered private and for Mesa's internal use. We might use any of those. Modifying or overwriting any private variable is at your own risk.
@@ -869,7 +1500,7 @@ SolaraViz(model, components=[make_space_component(agent_portrayal)])
 
 #### Plotting "measures"
 
-"Measure" plots also need to be made explicit here. Previously, measure could either be 1) A function that receives a model and returns a solara component or 2) A string or list of string of variables that are collected by the datacollector and are to be plotted as a line plot. 1) still works, but you can pass that function to "components" directly. 2) needs to explicitly call the `make_plot_measure()`function.
+"Measure" plots also need to be made explicit here. Previously, measure could either be 1) A function that receives a model and returns a solara component or 2) A string or list of string of variables that are collected by the datacollector and are to be plotted as a line plot. 1) still works, but you can pass that function to "components" directly. 2) needs to explicitly call the `make_plot_component()` function.
 
 ```python
 # old

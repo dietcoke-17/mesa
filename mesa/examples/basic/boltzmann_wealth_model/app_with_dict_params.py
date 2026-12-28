@@ -1,3 +1,5 @@
+from dataclasses import field
+
 import altair as alt
 
 import mesa.visualization.solara_viz as solara_viz
@@ -30,8 +32,8 @@ def agent_portrayal(agent):
 class DictParamsScenario(BoltzmannScenario):
     """Scenario that bundles the grid size into a single ``grid_dimensions`` dict."""
 
-    # Scenarios are frozen and never mutate class defaults, so a dict is safe here.
-    grid_dimensions: dict = {"width": 10, "height": 10}  # noqa: RUF012
+    # A dict is mutable, so each scenario needs its own copy of the default
+    grid_dimensions: dict = field(default_factory=lambda: {"width": 10, "height": 10})
 
 
 class BoltzmannWealthWithDictParams(BoltzmannWealth):

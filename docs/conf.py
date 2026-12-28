@@ -50,8 +50,8 @@ extensions = [
     "sphinx_copybutton",  # For copying the code in the documentation
 ]
 
-# Render $...$ and $$...$$ as math in Markdown and notebook cells
-myst_enable_extensions = ["dollarmath"]
+# Render > [!NOTE] callouts, and $...$ and $$...$$ as math, in Markdown and notebook cells
+myst_enable_extensions = ["alert", "dollarmath"]
 
 # Link [source] to the module where an object is defined, not to a re-export
 viewcode_follow_imported_members = False
@@ -377,6 +377,13 @@ def setup_examples_pages():
     with open(os.path.join(examples_folder, "README.md")) as fh:
         readme_md = fh.read()
 
+    # The README sits inside the examples directory, while the generated index
+    # sits one level above the example pages.
+    for _, example_path in examples_md:
+        readme_md = readme_md.replace(
+            f"]({example_path})", f"](examples/{example_path})"
+        )
+
     with open(os.path.join(HERE, "examples.md"), "w") as fh:
         content = template.substitute(
             dict(
@@ -392,7 +399,24 @@ def setup_examples_pages():
         fh.write(content)
 
 
+# The notebooks link to their copy on main. Point those links at the branch or tag
+# Read the Docs is building, so that they open the version the reader is looking at.
+notebook_ref = "main"
+if os.environ.get("READTHEDOCS_VERSION_TYPE") in ("branch", "tag"):
+    notebook_ref = os.environ["READTHEDOCS_GIT_IDENTIFIER"]
+
+
+def set_notebook_ref(app, docname, source):
+    """Point the Colab and Binder links in a page at the version being built."""
+    for link in (
+        "colab.research.google.com/github/mesa/mesa/blob/{}/",
+        "mybinder.org/v2/gh/mesa/mesa/{}?",
+    ):
+        source[0] = source[0].replace(link.format("main"), link.format(notebook_ref))
+
+
 def setup(app):
+    app.connect("source-read", set_notebook_ref)
     setup_examples_pages()
 
 

@@ -2,6 +2,8 @@
 Solara-based visualization for the Spatial Prisoner's Dilemma Model.
 """
 
+import altair as alt
+
 from mesa.examples.advanced.pd_grid.model import PdGrid, PrisonersDilemmaScenario
 from mesa.visualization import (
     Slider,
@@ -21,6 +23,9 @@ def pd_agent_portrayal(agent):
     )
 
 
+# The grid sliders go up to 100 x 100 agents, past Altair's default of 5000 rows
+alt.data_transformers.disable_max_rows()
+
 # Model parameters
 model_params = {
     "rng": {
@@ -32,7 +37,7 @@ model_params = {
     "height": Slider("Grid Height", value=50, min=10, max=100, step=1),
     "activation_order": {
         "type": "Select",
-        "value": "Random",
+        "value": "Simultaneous",
         "values": PdGrid.activation_regimes,
         "label": "Activation Regime",
     },
@@ -43,7 +48,7 @@ model_params = {
 plot_component = make_plot_component("Cooperating_Agents", backend="altair", grid=True)
 
 # Initialize model
-initial_model = PdGrid(scenario=PrisonersDilemmaScenario())
+initial_model = PdGrid(scenario=PrisonersDilemmaScenario(rng=42))
 # Create grid and agent visualization component using Altair
 renderer = (
     SpaceRenderer(initial_model, backend="altair")

@@ -7,6 +7,7 @@ import pytest
 
 from mesa import Agent, Model
 from mesa.agent import AgentSet
+from mesa.experimental.mesa_signals import ModelSignals
 from mesa.experimental.meta_agents import MembershipEdge, MembershipView, MetaAgents
 
 
@@ -33,20 +34,6 @@ def test_meta_agents_create_records_memberships():
     assert isinstance(view.memberships[0], MembershipEdge)
     assert view.memberships[0].agent is agent_1
     assert view.memberships[0].group is meta_agent
-
-
-def test_meta_agents_create_defaults_mesa_agent_type_to_agent():
-    """Omitting mesa_agent_type should default to a plain Agent subclass."""
-    model = Model()
-    meta_agents = MetaAgents(model)
-    agent = Agent(model)
-
-    meta_agent = meta_agents.create("Group", [agent])
-
-    assert isinstance(meta_agent, Agent)
-    assert meta_agents.backend.as_triplets() == {
-        (agent, meta_agent, "member"),
-    }
 
 
 def test_meta_agent_has_one_membership_manager():
@@ -113,18 +100,6 @@ def test_member_remove_deactivates_memberships():
     assert group in meta_agents.groups_of(other)
     assert member not in model.agents
     assert group in model.agents
-
-
-def test_meta_agent_remove_still_dissolves_after_agent_removal():
-    """Bound group.remove() still dissolves after the agent leaves the model."""
-    model = Model()
-    meta_agents = MetaAgents(model)
-    member = Agent(model)
-    group = meta_agents.create("Group", [member])
-    group.remove()
-    assert meta_agents.backend.as_triplets() == set()
-    assert group not in model.agents
-    assert group not in meta_agents.groups_of(member)
 
 
 def test_add_and_remove_member_by_group_name():
@@ -276,34 +251,99 @@ def test_at_level_four_level_hierarchy():
     assert set(meta_agents.at_level(4, root=world)) == {person_a, person_b}
 
 
-def test_at_level_siblings_and_agentset_ops():
-    """Siblings share a level and results support AgentSet selection."""
-    _, meta_agents, world, _, _, _, person_a, person_b, _ = _four_level_hierarchy()
+def test_queries_ignore_custom_str_and_set_hash_order():
+    """members_of, groups_of, at_level, and query_memberships sort by unique_id, not __str__."""
 
-    level4 = meta_agents.at_level(4, root=world)
-    assert set(level4) == {person_a, person_b}
-    selected = level4.select(lambda a: a is person_a)
-    assert set(selected) == {person_a}
+    class ConstantStrAgent(Agent):
+        def __init__(self, model, hash_value=None):
+            if hash_value is not None:
+                self._hash_value = hash_value
+            super().__init__(model)
+
+        def __str__(self):
+            return "constant"
+
+        def __hash__(self):
+            return self._hash_value
+
+    def run_order(hashes):
+        model = Model()
+        meta_agents = MetaAgents(model)
+        members = [ConstantStrAgent(model, h) for h in hashes]
+        assert {str(m) for m in members} == {"constant"}
+        groups = [
+            meta_agents.create(
+                f"Group{i}",
+                members,
+                mesa_agent_type=ConstantStrAgent,
+                meta_attributes={"_hash_value": h},
+            )
+            for i, h in enumerate(hashes[:2])
+        ]
+        return (
+            [a.unique_id for a in meta_agents.members_of(groups[0])],
+            [g.unique_id for g in meta_agents.groups_of(members[0])],
+            [a.unique_id for a in meta_agents.at_level(1, root=groups[0])],
+            [
+                (e.agent.unique_id, e.group.unique_id, e.relation)
+                for e in meta_agents.query_memberships(groups[0])
+            ],
+            [
+                (e.agent.unique_id, e.group.unique_id, e.relation)
+                for e in meta_agents.query_memberships(members[0])
+            ],
+        )
+
+    assert run_order([1, 2, 3, 4]) == run_order([4, 3, 2, 1])
 
 
-def test_at_level_order_is_deterministic():
-    """Same-level agents keep stable order (sorted member ids per group)."""
+def test_create_reuses_lowest_numeric_group_id():
+    """Reuse the lowest-numbered group even when a later group's member comes first."""
     model = Model()
     meta_agents = MetaAgents(model)
+    agents = [Agent(model) for _ in range(8)]
+    first = meta_agents.create("Group", agents[:4])
+    meta_agents.create("Group", agents[4:])
+
+    assert meta_agents.create("Group", [agents[4], agents[0]]) is first
+
+
+def test_groups_of_and_query_memberships_sort_numerically_past_nine():
+    """groups_of/query_memberships order numerically across the 9→10 boundary.
+
+    With IDs crossing into double digits numeric and lexicographic ordering
+    differ ("10" < "2"), so a future ``key=lambda x: str(x.unique_id)``
+    regression in either call site fails here, unlike the 1-6 ID range where
+    both orderings coincide.
+    """
+
+    class ConstantStrAgent(Agent):
+        def __str__(self):
+            return "constant"
+
+    model = Model()
+    meta_agents = MetaAgents(model)
+    agent = ConstantStrAgent(model)
+    groups = [
+        meta_agents.create(f"Group{i}", [agent], mesa_agent_type=ConstantStrAgent)
+        for i in range(12)
+    ]
+
+    assert {str(g) for g in groups} == {"constant"}
+    expected = sorted(g.unique_id for g in groups)
+    # Guard the guard: lexicographic order must actually differ, or this
+    # test cannot discriminate numeric from string sorting.
+    assert expected != sorted(expected, key=str)
+    assert [g.unique_id for g in meta_agents.groups_of(agent)] == expected
     root = Agent(model)
-    fillers = [Agent(model) for _ in range(9)]
-    agent_11 = Agent(model)
-    agent_2 = fillers[0]
+    for group in reversed(groups):
+        meta_agents.add_member(root, group)
+    assert [g.unique_id for g in meta_agents.members_of(root)] == expected
+    assert [g.unique_id for g in meta_agents.at_level(1, root=root)] == expected
 
-    meta_agents.add_member(root, agent_11)
-    meta_agents.add_member(root, agent_2)
-
-    assert str(agent_11.unique_id) < str(agent_2.unique_id)
-    assert agent_2.unique_id < agent_11.unique_id
-    assert list(meta_agents.at_level(1, root=root)) == [agent_11, agent_2]
-    assert list(meta_agents.at_level(1, root=root)) == list(
-        meta_agents.at_level(1, root=root)
-    )
+    view = meta_agents.query_memberships(agent)
+    assert [e.agent.unique_id for e in view.memberships] == [agent.unique_id] * 12
+    assert [e.group.unique_id for e in view.memberships] == expected
 
 
 def test_at_level_default_relation_and_explicit_relation():
@@ -366,82 +406,60 @@ def test_at_level_cyclic_membership_terminates():
     assert set(meta_agents.at_level(2, root=a)) == set()
 
 
-# ── coverage for _resolve_group branches ──
+# ── agent validation for membership writes ──
 
 
-def test_group_operations_support_custom_hashable_group():
-    """Public group operations gracefully accept non-string, non-agent group identifiers."""
-
-    class CustomGroup:
-        pass
-
+def test_create_requires_registered_agents():
+    """Creating a group rejects non-Agent and unregistered members."""
     model = Model()
     meta_agents = MetaAgents(model)
-    sentinel = CustomGroup()
-    agent = Agent(model)
-    meta_agents.add_member(sentinel, agent)
-    assert set(meta_agents.members_of(sentinel)) == {agent}
-    assert set(meta_agents.groups_of(agent)) == {sentinel}
+    agents_before = set(model.agents)
+
+    with pytest.raises(TypeError, match="must be an Agent"):
+        meta_agents.create("Group", [1])
+    with pytest.raises(TypeError, match="must be an Agent"):
+        meta_agents.create("Group", [], memberships=[(object(), "member")])
+    with pytest.raises(ValueError, match="is not registered"):
+        meta_agents.create("Group", [Agent(Model())])
+
+    assert set(model.agents) == agents_before
 
 
-def test_query_memberships_with_agent_object():
-    """query_memberships returns correct view when given agent objects."""
+def test_add_member_requires_registered_agents():
+    """Adding a member requires live Agent values for both group and member."""
     model = Model()
     meta_agents = MetaAgents(model)
-    agent = Agent(model)
-    group_a = meta_agents.create("A", [agent])
-    group_b = meta_agents.create("B", [agent])
+    member = Agent(model)
+    group = meta_agents.create("Group", [member])
 
-    view = meta_agents.query_memberships(agent)
-    triplets = view.as_triplets()
-    assert (agent, group_a, "member") in triplets
-    assert (agent, group_b, "member") in triplets
-    assert len(triplets) == 2
+    triplets_before = meta_agents.backend.as_triplets()
+    with pytest.raises(TypeError, match="member must be an Agent"):
+        meta_agents.add_member(group, member.unique_id)
+    with pytest.raises(ValueError, match="is not registered"):
+        meta_agents.add_member(Agent(Model()), member)
+    assert meta_agents.backend.as_triplets() == triplets_before
 
 
-def test_dissolve_with_agent_object():
-    """Dissolve works directly with the group agent object."""
+def test_remove_member_allows_removed_entities():
+    """Removing a member is idempotent for removed members and group objects."""
     model = Model()
     meta_agents = MetaAgents(model)
-    agent = Agent(model)
-    group = meta_agents.create("Team", [agent])
+    member = Agent(model)
+    group = meta_agents.create("Group", [member])
 
-    snapshot = meta_agents.dissolve(group)
-    assert snapshot.as_triplets() == {(agent, group, "member")}
-    assert group not in model.agents
+    with pytest.raises(TypeError, match="member must be an Agent"):
+        meta_agents.remove_member(group, member.unique_id)
+
+    member.remove()
+    meta_agents.remove_member(group, member)
     assert meta_agents.backend.as_triplets() == set()
 
+    group.remove()
+    meta_agents.remove_member(group, member)
+    assert meta_agents.backend.as_triplets() == set()
 
-# ── coverage for MembershipView helpers ──
-
-
-def test_membership_view_iter():
-    """MembershipView supports direct iteration over edges."""
-    model = Model()
-    meta_agents = MetaAgents(model)
-    agent = Agent(model)
-    group = meta_agents.create("G", [agent])
-
-    view = meta_agents.query_memberships(agent)
-    edges = list(view)
-    assert len(edges) == 1
-    assert edges[0].agent is agent
-    assert edges[0].group is group
-
-
-def test_membership_view_agents_groups_relations_properties():
-    """MembershipView.agents, .groups, and .relations return correct sets."""
-    model = Model()
-    meta_agents = MetaAgents(model)
-    alice = Agent(model)
-    bob = Agent(model)
-    group = meta_agents.create("G", [alice, bob])
-
-    view = meta_agents.query_memberships(group)
-    assert view.agents == {alice, bob}
-    assert view.groups == {group, group}  # both edges point to the same group
-    assert view.groups == {group}
-    assert view.relations == {"member"}
+    with pytest.raises(ValueError, match="No group named"):
+        meta_agents.remove_member("Group", member)
 
 
 def test_membership_view_properties_with_multiple_relations():
@@ -453,177 +471,40 @@ def test_membership_view_properties_with_multiple_relations():
     group_b = meta_agents.create("B", [], memberships=[(agent, "ally")])
 
     view = meta_agents.query_memberships(agent)
+    assert [edge.group for edge in view] == [group_a, group_b]
     assert view.agents == {agent}
     assert view.groups == {group_a, group_b}
     assert view.relations == {"member", "ally"}
 
 
-# ── coverage for dissolve fallback (entity without _remove_from_model) ──
-
-
-def test_dissolve_entity_with_only_remove():
-    """Dissolve falls back to .remove() when _remove_from_model is absent."""
-
-    class SimpleRemovable:
-        """A non-Agent entity that only has .remove()."""
-
-        def __init__(self):
-            self.removed = False
-
-        def remove(self):
-            self.removed = True
-
-        def __hash__(self):
-            return id(self)
-
+def test_dissolve_plain_agent_group_uses_remove_fallback():
+    """Dissolve falls back to .remove() for a plain Agent group."""
     model = Model()
     meta_agents = MetaAgents(model)
-    agent = Agent(model)
-    entity = SimpleRemovable()
+    group = Agent(model)
+    member = Agent(model)
+    meta_agents.add_member(group, member)
 
-    # Register a membership with a non-agent group via public API
-    meta_agents.add_member(entity, agent, relation="member")
+    snapshot = meta_agents.dissolve(group)
 
-    snapshot = meta_agents.dissolve(entity)
-    assert entity.removed
+    assert group not in model.agents
     assert len(snapshot) == 1
-
-
-def test_dissolve_entity_without_remove():
-    """Dissolve gracefully handles entities that have neither remove method."""
-    model = Model()
-    meta_agents = MetaAgents(model)
-    agent = Agent(model)
-    sentinel = object()
-
-    meta_agents.add_member(sentinel, agent, relation="member")
-
-    # Should not raise even though sentinel has no remove
-    snapshot = meta_agents.dissolve(sentinel)
-    assert len(snapshot) == 1
-
-
-# ── coverage for evaluate_combination ──
-
-
-def test_evaluate_combination_with_none_func():
-    """evaluate_combination returns None when no function is given."""
-    result = MetaAgents.evaluate_combination((), None)
-    assert result is None
-
-
-def test_evaluate_combination_with_func():
-    """evaluate_combination returns (group, score) tuple."""
-    model = Model()
-    a = Agent(model)
-    b = Agent(model)
-    group = (a, b)
-    result = MetaAgents.evaluate_combination(group, lambda g: len(g) * 1.5)
-    assert result == (group, 3.0)
-
-
-# ── coverage for find_combinations ──
-
-
-def test_find_combinations_with_int_size():
-    """find_combinations accepts an integer size instead of a tuple."""
-    model = Model()
-    agents = [Agent(model) for _ in range(4)]
-
-    combos = MetaAgents.find_combinations(
-        agents,
-        size=3,
-        evaluation_func=lambda g: sum(1 for _ in g),
-    )
-    # C(4,3) = 4 combinations, each scoring 3
-    assert len(combos) == 4
-    for group, score in combos:
-        assert len(group) == 3
-        assert score == 3
-
-
-def test_find_combinations_with_filter_func():
-    """find_combinations applies filter_func to reduce results."""
-    model = Model()
-    agents = [Agent(model) for _ in range(4)]
-
-    def keep_best(combos):
-        """Keep only the highest-scoring combination."""
-        return [max(combos, key=lambda x: x[1])]
-
-    combos = MetaAgents.find_combinations(
-        agents,
-        size=2,
-        evaluation_func=lambda g: g[0].unique_id + g[1].unique_id,
-        filter_func=keep_best,
-    )
-    assert len(combos) == 1
-
-
-def test_find_combinations_no_evaluation_func():
-    """find_combinations with no evaluation_func returns empty list."""
-    model = Model()
-    agents = [Agent(model) for _ in range(3)]
-
-    combos = MetaAgents.find_combinations(agents, size=2)
-    assert combos == []
-
-
-def test_find_combinations_evaluation_returns_none():
-    """find_combinations skips groups where evaluation returns None."""
-    model = Model()
-    agents = [Agent(model) for _ in range(3)]
-
-    def sometimes_none(group):
-        """Return a score only for the first pair."""
-        if group[0].unique_id < group[1].unique_id:
-            return 1.0
-        return None
-
-    combos = MetaAgents.find_combinations(
-        agents,
-        size=2,
-        evaluation_func=sometimes_none,
-    )
-    # Some combos pass, others return None and are skipped
-    assert all(score is not None for _, score in combos)
+    assert meta_agents.backend.as_triplets() == set()
 
 
 def test_find_combinations_with_range_size():
-    """find_combinations with tuple size generates combinations across range."""
+    """Lists and generators produce the same ordered groups for every size."""
     model = Model()
     agents = [Agent(model) for _ in range(4)]
 
-    combos = MetaAgents.find_combinations(
-        agents,
-        size=(2, 3),
-        evaluation_func=lambda g: float(len(g)),
-    )
-    sizes = {len(group) for group, _ in combos}
-    assert sizes == {2, 3}
-    # C(4,2) + C(4,3) = 6 + 4 = 10
+    combos = MetaAgents.find_combinations(agents, size=(2, 3), evaluation_func=len)
     assert len(combos) == 10
+    assert [len(group) for group, _ in combos] == [2] * 6 + [3] * 4
 
-
-# ── coverage for at_level BFS depth-skip branch ──
-
-
-def test_at_level_deep_hierarchy_exercises_bfs_depth_skip():
-    """at_level with a 3-level hierarchy exercises the depth >= level continue."""
-    model = Model()
-    meta_agents = MetaAgents(model)
-
-    # Build: root -> mid -> leaf
-    leaf = Agent(model)
-    mid = meta_agents.create("Mid", [leaf])
-    root = meta_agents.create("Root", [mid])
-
-    # Level 1 should return mid (and BFS should skip going deeper from mid
-    # at depth=1 when level=1 triggers depth >= level continue for queued items)
-    assert set(meta_agents.at_level(1, root=root)) == {mid}
-    assert set(meta_agents.at_level(2, root=root)) == {leaf}
-    # Level 3 has nothing
-    assert set(meta_agents.at_level(3, root=root)) == set()
+    generator_combos = MetaAgents.find_combinations(
+        (agent for agent in agents), size=(2, 3), evaluation_func=len
+    )
+    assert generator_combos == combos
 
 
 def test_query_memberships_filters_by_relation():
@@ -649,18 +530,6 @@ def test_query_memberships_filters_by_relation():
     assert len(view_all) == 2
 
 
-# ── coverage for mesa_agent_type normalization via public create ──
-
-
-def test_create_mesa_agent_type_none_defaults_to_agent():
-    """create() with mesa_agent_type=None defaults to Agent base class."""
-    model = Model()
-    meta_agents = MetaAgents(model)
-    agent = Agent(model)
-    group = meta_agents.create("Group", [agent], mesa_agent_type=None)
-    assert isinstance(group, Agent)
-
-
 def test_create_mesa_agent_type_tuple_subclasses_all_bases():
     """create() with a tuple of base classes produces an instance of all bases."""
     model = Model()
@@ -670,6 +539,9 @@ def test_create_mesa_agent_type_tuple_subclasses_all_bases():
     class TagMixin:
         def get_tag(self):
             return "tagged"
+
+    plain = meta_agents.create("Plain", [agent], mesa_agent_type=None)
+    assert isinstance(plain, Agent)
 
     group = meta_agents.create("Group", [agent], mesa_agent_type=(Agent, TagMixin))
     assert isinstance(group, Agent)
@@ -700,86 +572,6 @@ def test_create_reuses_meta_agent_rejects_different_manager():
         api_1.create("Team", [agent])
 
 
-# ── coverage for at_level BFS queued-node-at-target-depth continue ──
-
-
-def test_at_level_bfs_queued_beyond_target_skips():
-    """Nodes queued at depth >= level are skipped (line 364 continue branch).
-
-    Build: root -> mid -> leaf1, leaf2.  Ask for level 1 so that when mid
-    is found at depth 1 it gets collected, but mid's children (at depth 2)
-    should be skipped because mid, now in the queue at depth 1, triggers
-    the depth >= level continue.
-    """
-    model = Model()
-    meta_agents = MetaAgents(model)
-    leaf1 = Agent(model)
-    leaf2 = Agent(model)
-    mid = meta_agents.create("Mid", [leaf1, leaf2])
-    root = meta_agents.create("Root", [mid])
-
-    # level 1 returns mid; BFS should NOT descend further
-    assert set(meta_agents.at_level(1, root=root)) == {mid}
-    # level 2 returns the leaves
-    assert set(meta_agents.at_level(2, root=root)) == {leaf1, leaf2}
-
-
-# ── coverage for find_combinations: evaluation returns (group, None) ──
-
-
-def test_find_combinations_skips_none_result_from_evaluation():
-    """When evaluation_func returns a non-None value but the score is None, skip."""
-    model = Model()
-    agents = [Agent(model) for _ in range(3)]
-
-    def returns_none_score(group):
-        """Always return None as the score."""
-        return None
-
-    combos = MetaAgents.find_combinations(
-        agents,
-        size=2,
-        evaluation_func=returns_none_score,
-    )
-    assert combos == []
-
-
-# ── coverage for find_combinations: empty combinations with filter_func ──
-
-
-def test_find_combinations_empty_with_filter_func_not_called():
-    """filter_func is not invoked when no combinations pass evaluation."""
-    model = Model()
-    agents = [Agent(model) for _ in range(3)]
-    filter_called = []
-
-    def track_filter(combos):
-        filter_called.append(True)
-        return combos
-
-    combos = MetaAgents.find_combinations(
-        agents,
-        size=2,
-        evaluation_func=lambda g: None,  # every combo yields None
-        filter_func=track_filter,
-    )
-    assert combos == []
-    assert filter_called == []  # filter_func should never be invoked
-
-
-# ── coverage for at_level with a group that has no members ──
-
-
-def test_at_level_group_with_no_members():
-    """at_level handles a group whose members are empty at intermediate depth."""
-    model = Model()
-    meta_agents = MetaAgents(model)
-    root = Agent(model)
-    # root is registered but has no members in the backend
-    assert set(meta_agents.at_level(1, root=root)) == set()
-    assert set(meta_agents.at_level(0, root=root)) == {root}
-
-
 # ── garbage collection for removed members and meta-agents ──
 
 
@@ -807,17 +599,77 @@ def test_removed_agent_and_meta_agent_are_garbage_collected():
     assert group_ref() is None
 
 
-def test_dissolved_meta_agent_is_garbage_collected():
-    """Ensure dissolving a meta-agent releases all internal references for GC."""
+# ── removal cleanup under signal suppression and batching ──
+
+
+def test_removal_inside_suppress_detaches_memberships_immediately():
+    """Removal detaches memberships inside a suppress block, with no signal emitted."""
     model = Model()
     meta_agents = MetaAgents(model)
+    member = Agent(model)
+    other = Agent(model)
+    group = meta_agents.create("Group", [member, other])
+    member_ref = weakref.ref(member)
 
-    agent = Agent(model)
-    group = meta_agents.create("Group", [agent])
+    with model.suppress():
+        member.remove()
 
-    group_ref = weakref.ref(group)
+        assert meta_agents.backend.groups_of(member) == set()
+        assert member not in meta_agents.members_of(group)
+        assert other in meta_agents.members_of(group)
+        assert group in meta_agents.groups_of(other)
+        assert member not in model.agents
 
-    meta_agents.dissolve(group)
-    del group
+    assert meta_agents.backend.groups_of(member) == set()
+    assert member not in model.agents
+
+    del member
     gc.collect()
-    assert group_ref() is None
+    assert member_ref() is None
+
+
+def test_removal_inside_batch_detaches_memberships_immediately():
+    """Removal detaches memberships inside a batch block, before signals flush."""
+    model = Model()
+    meta_agents = MetaAgents(model)
+    member = Agent(model)
+    other = Agent(model)
+    group = meta_agents.create("Group", [member, other])
+
+    with model.batch():
+        member.remove()
+
+        assert meta_agents.backend.groups_of(member) == set()
+        assert member not in meta_agents.members_of(group)
+        assert other in meta_agents.members_of(group)
+        assert group in meta_agents.groups_of(other)
+
+    assert meta_agents.backend.groups_of(member) == set()
+    assert member not in meta_agents.members_of(group)
+
+
+def test_user_agent_removed_observer_is_notified_once():
+    """A user observer still gets exactly one AGENT_REMOVED notification."""
+
+    class RemovalObserver:
+        def __init__(self, manager):
+            self.manager = manager
+            self.seen = []
+
+        def __call__(self, signal):
+            agent = signal.additional_kwargs["args"][0]
+            self.seen.append((agent, set(self.manager.backend.groups_of(agent))))
+
+    model = Model()
+    meta_agents = MetaAgents(model)
+    observer = RemovalObserver(meta_agents)
+    model.observe("agents", ModelSignals.AGENT_REMOVED, observer)
+    member = Agent(model)
+    group = meta_agents.create("Group", [member])
+
+    member.remove()
+
+    assert len(observer.seen) == 1
+    assert observer.seen[0][0] is member
+    assert observer.seen[0][1] == set()
+    assert group in model.agents

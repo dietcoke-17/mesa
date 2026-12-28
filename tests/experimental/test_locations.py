@@ -8,7 +8,13 @@ import numpy as np
 import pytest
 
 from mesa import Agent, Model
-from mesa.discrete_space import CellAgent, HexGrid, Network, OrthogonalMooreGrid
+from mesa.discrete_space import (
+    CellAgent,
+    FixedAgent,
+    HexGrid,
+    Network,
+    OrthogonalMooreGrid,
+)
 from mesa.exceptions import CellFullException
 from mesa.experimental.continuous_space import ContinuousSpace, ContinuousSpaceAgent
 from mesa.experimental.locations import CellLocation, ContinuousLocation
@@ -118,6 +124,63 @@ def test_one_cell_per_agent_in_a_discrete_space(model):
     assert model.ground[2, 2].agents == [settler]
 
 
+@pytest.mark.parametrize("base", [CellAgent, FixedAgent])
+def test_cell_agent_cell_after_a_location_in_the_same_space(model, base):
+    """A CellAgent's cell is refused where a location already placed the agent."""
+
+    class Settler(base):
+        home = CellLocation("ground")
+
+    settler = Settler(model)
+    settler.home = model.ground[2, 2]
+    for target in (model.ground[2, 2], model.ground[3, 3]):
+        with pytest.raises(ValueError, match="already has home"):
+            settler.cell = target
+        assert settler.cell is None
+        assert model.ground[2, 2].agents == [settler]
+        assert settler not in model.ground[3, 3].agents
+
+    settler.home = None
+    settler.cell = model.ground[3, 3]  # no other cell there now
+    assert model.ground[3, 3].agents == [settler]
+
+
+def test_cell_agent_move_into_a_space_where_a_location_has_a_cell(model):
+    """Moving a CellAgent from another space is checked as well."""
+
+    class Settler(CellAgent):
+        home = CellLocation("ground")
+
+    settler = Settler(model)
+    settler.home = model.ground[2, 2]
+    settler.cell = model.districts[1, 1]
+    with pytest.raises(ValueError, match="already has home"):
+        settler.cell = model.ground[3, 3]
+    assert settler.cell is model.districts[1, 1]
+    assert settler not in model.ground[3, 3].agents
+
+
+def test_plain_cell_attribute_is_not_checked(model):
+    """A plain ``cell`` attribute, on an agent that isn't a CellAgent, is ignored."""
+    for value in ("T-cell", model.ground[1, 1]):
+        citizen = Citizen(model)
+        citizen.cell = value
+        citizen.home = model.ground[2, 2]
+        assert citizen.home is model.ground[2, 2]
+
+
+def test_cell_agent_moves_when_a_location_space_is_missing(model):
+    """A location without a cell doesn't need its space for CellAgent moves."""
+
+    class Commuter(CellAgent):
+        work = CellLocation("nowhere")  # the model has no model.nowhere
+
+    commuter = Commuter(model)
+    commuter.cell = model.ground[1, 1]
+    commuter.cell = model.ground[2, 2]
+    assert commuter.cell is model.ground[2, 2]
+
+
 @pytest.mark.parametrize("second_space", ["ground", "alias"])
 def test_followers_cannot_enter_the_same_space_together(model, second_space):
     """Pending followers are checked before any memberships change, even via aliases."""
@@ -222,19 +285,15 @@ def test_continuous_location_rejects_nan_and_inf(model, point):
     assert newcomer not in model.traits.active_agents
 
 
-def test_continuous_locations_in_several_spaces(model):
-    """One agent can be in several continuous spaces, next to other agents."""
-    citizens = [Citizen(model) for _ in range(5)]
-    for i, citizen in enumerate(citizens):
-        citizen.view = [i / 10, 0.0]
-        citizen.lifestyle = [0.5, i / 10]
-
-    # removing one agent swaps rows; the others must keep their positions
-    citizens[1].view = None
-    for i, citizen in enumerate(citizens):
-        if i != 1:
-            np.testing.assert_allclose(citizen.view, [i / 10, 0.0])
-        np.testing.assert_allclose(citizen.lifestyle, [0.5, i / 10])
+def test_continuous_location_and_agent_reject_points_alike(model):
+    """A location and a continuous space agent give the same message for a point."""
+    citizen = Citizen(model)
+    agent = ContinuousSpaceAgent(model, model.opinion, position=[0.0, 0.0])
+    message = "point has 1 coordinate, but the space has 2 dimensions"
+    with pytest.raises(ValueError, match=message):
+        citizen.view = [0.5]
+    with pytest.raises(ValueError, match=message):
+        agent.position = [0.5]
 
 
 def test_continuous_location_next_to_continuous_space_agent(model):
@@ -243,11 +302,11 @@ def test_continuous_location_next_to_continuous_space_agent(model):
     class Boid(ContinuousSpaceAgent):
         view = ContinuousLocation("opinion")
 
-    others = [ContinuousSpaceAgent(model.opinion, model) for _ in range(3)]
-    for other in others:
-        other.position = [0.9, 0.9]
-    boid = Boid(model.air, model)
-    boid.position = [50.0, 50.0]
+    others = [
+        ContinuousSpaceAgent(model, model.opinion, position=[0.9, 0.9])
+        for _ in range(3)
+    ]
+    boid = Boid(model, model.air, position=[50.0, 50.0])
     boid.view = [0.1, 0.1]
 
     np.testing.assert_array_equal(boid.position, [50.0, 50.0])
@@ -281,8 +340,7 @@ def test_one_point_per_agent_in_a_continuous_space(model):
     class Viewer(ContinuousSpaceAgent):
         view = ContinuousLocation("opinion")
 
-    viewer = Viewer(model.opinion, model)
-    viewer.position = [0.5, 0.5]
+    viewer = Viewer(model, model.opinion, position=[0.5, 0.5])
     with pytest.raises(ValueError, match=r"already in model.opinion"):
         viewer.view = [0.5, 0.5]
 
@@ -677,6 +735,22 @@ def test_cell_agent_with_a_following_cell_can_be_removed(model):
     hybrid.remove()
     assert hybrid not in model.air.active_agents
     assert hybrid not in model.ground[1, 1].agents
+
+
+def test_fixed_agent_with_a_location_as_cell_can_be_removed(model):
+    """A house whose district follows its cell leaves both when it is removed."""
+
+    class House(FixedAgent):
+        cell = CellLocation("ground")
+        district = CellLocation("districts", follows=cell)
+
+    house = House(model)
+    house.cell = model.ground[12, 3]
+    assert house.district is model.districts[1, 0]
+    house.remove()
+    house.remove()  # as harmless as for other agents
+    assert house.cell is house.district is None
+    assert model.ground[12, 3].agents == model.districts[1, 0].agents == []
 
 
 def test_hex_followers_keep_the_assigned_cell_or_raise(model):

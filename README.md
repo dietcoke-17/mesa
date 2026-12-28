@@ -11,7 +11,7 @@
 | Cite    | [![DOI](https://joss.theoj.org/papers/10.21105/joss.07668/status.svg)](https://doi.org/10.21105/joss.07668) |
 
 Mesa allows users to quickly create agent-based models using built-in
-core components (such as spatial grids and agent schedulers) or
+core components (such as spatial grids and event scheduling) or
 customized implementations; visualize them using a browser-based
 interface; and analyze their results using Python's data analysis
 tools. Its goal is to be the Python-based alternative to NetLogo,
@@ -75,44 +75,6 @@ For resources or help on using Mesa, check out the following:
 -   [Discussions](https://github.com/mesa/mesa/discussions) (GitHub threaded discussions about Mesa)
 -   [Discord](https://discord.gg/UUGJvdtEJu) (Chat Forum via Discord to talk about Mesa)
 
-## Running Mesa in Docker
-
-You can run Mesa in a Docker container in a few ways.
-
-If you are a Mesa developer, first [install Docker
-Compose](https://docs.docker.com/compose/install/) and then, in the
-folder containing the Mesa Git repository, you run:
-
-``` bash
-$ docker compose up
-# If you want to make it run in the background, you instead run
-$ docker compose up -d
-```
-
-This runs the Schelling model, as an example.
-
-With the docker-compose.yml file in this Git repository, the `docker compose up` command does two important things:
-
--   It mounts the mesa root directory (relative to the
-    docker-compose.yml file) into /opt/mesa and runs pip install -e on
-    that directory so your changes to mesa should be reflected in the
-    running container.
--   It binds the docker container's port 8765 to your host system's
-    port 8765 so you can interact with the running model as usual by
-    visiting localhost:8765 on your browser
-
-If you are a model developer that wants to run Mesa on a model, you need
-to:
-
--   make sure that your model folder is inside the folder containing the
-    docker-compose.yml file
--   change the `MODEL_DIR` variable in docker-compose.yml to point to
-    the path of your model
--   make sure that the model folder contains an app.py file
-
-Then, you just need to run `docker compose up -d` to have it
-accessible from `localhost:8765`.
-
 ## Contributing to Mesa
 
 Want to join the Mesa team or just curious about what is happening with
@@ -124,14 +86,9 @@ Mesa? You can\...
 >     agendas and notes on [Mesa discussions](https://github.com/mesa/mesa/discussions)).
 > -   Just check out the code on [GitHub](https://github.com/mesa/mesa/).
 
-If you run into an issue, please file a [ticket](https://github.com/mesa/mesa/issues) for us to discuss. If
-possible, follow up with a pull request.
+The best way to start is to [build a model](https://github.com/mesa/mesa/blob/main/CONTRIBUTING.md#start-with-a-model) of a problem you care about. If you run into a bug or something that's hard to do in Mesa, open an [issue](https://github.com/mesa/mesa/issues) or [discussion](https://github.com/mesa/mesa/discussions). For new features, let's agree on the problem and the design before you write the code.
 
-If you would like to add a feature, please reach out via [ticket](https://github.com/mesa/mesa/issues) or
-join a dev session (see [Mesa discussions](https://github.com/mesa/mesa/discussions)). A feature is most likely
-to be added if you build it!
-
-Don't forget to checkout the [Contributors guide](https://github.com/mesa/mesa/blob/main/CONTRIBUTING.md).
+Our [contributing guide](https://github.com/mesa/mesa/blob/main/CONTRIBUTING.md) explains how we work and how to submit a change.
 
 ## Citing Mesa
 

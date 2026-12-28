@@ -11,34 +11,32 @@ The model payoff table is:
 | **Cooperate** | 1, 1      | 0, D  |
 | **Defect**    | D, 0      | 0, 0  |
 
-Where *D* is the defection bonus, generally set higher than 1. In these runs, the defection bonus is set to $D=1.6$.
+Where *D* is the defection bonus, generally set higher than 1. In these runs, the defection bonus is set to $D=1.4$. The [original NetLogo model](https://ccl.northwestern.edu/netlogo/models/Prisoner%27sDilemmaBasicEvolutionary) uses $D=1.59$, starts with two thirds of the agents cooperating instead of half, and scores each round separately instead of adding up the scores.
 
-The Demographic Prisoner's Dilemma demonstrates how simple rules can lead to the emergence of widespread cooperation, despite the Defection strategy dominating each individual interaction game. However, it is also interesting for another reason: it is known to be sensitive to the activation regime employed in it.
+The Demographic Prisoner's Dilemma demonstrates how simple rules can lead to the emergence of widespread cooperation, despite the Defection strategy dominating each individual interaction game. However, it is also interesting for another reason: it is known to be sensitive to the activation regime employed in it. With the default regime, Simultaneous, cooperation recovers after a sharp drop in the first steps and spreads over most of the grid. With Random activation it sometimes dies out within a few steps, and with Sequential activation it often does.
 
 ## How to Run
 
-Install Mesa with recommended dependencies:
+Install Mesa with the recommended dependencies, following the [installation instructions](https://mesa.readthedocs.io/latest/#installation-options). Then run the example from this folder:
 
-pip install "mesa[rec]"
-
-Then run the example:
-
+```bash
 solara run app.py
+```
 
 Open the displayed local URL in your browser.
 
 ## Files
 
 * ``agents.py``: contains the agent class.
-* ``model.py``: contains the model class; the model takes a ``activation_order`` string as an argument, which determines in which order agents are activated: Sequential, Random or Simultaneous.
+* ``model.py``: contains the model class and its scenario; the scenario's ``activation_order`` determines in which order agents are activated: Sequential, Random or Simultaneous.
 * ``app.py``: contains the interactive visualization server.
-* ``Demographic Prisoner's Dilemma Activation Schedule.ipynb``: Jupyter Notebook for running the scheduling experiment. This runs the model three times, one for each activation type, and demonstrates how the activation regime drives the model to different outcomes.
+* ``analysis.ipynb``: Jupyter Notebook for running the scheduling experiment. This runs the model three times, one for each activation type, and demonstrates how the activation regime drives the model to different outcomes.
 
 ## Further Reading
 
 This model is adapted from:
 
-Wilensky, U. (2002). NetLogo PD Basic Evolutionary model. http://ccl.northwestern.edu/netlogo/models/PDBasicEvolutionary. Center for Connected Learning and Computer-Based Modeling, Northwestern University, Evanston, IL.
+Wilensky, U. (2002). NetLogo Prisoner's Dilemma Basic Evolutionary model. https://ccl.northwestern.edu/netlogo/models/Prisoner%27sDilemmaBasicEvolutionary. Center for Connected Learning and Computer-Based Modeling, Northwestern University, Evanston, IL.
 
 The Demographic Prisoner's Dilemma originates from:
 

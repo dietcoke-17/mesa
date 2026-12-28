@@ -1,4 +1,6 @@
-from mesa.examples.advanced.wolf_sheep.agents import GrassPatch, Sheep, Wolf
+import solara
+
+from mesa.examples.advanced.wolf_sheep.agents import Animal, GrassPatch, Sheep, Wolf
 from mesa.examples.advanced.wolf_sheep.model import WolfSheep, WolfSheepScenario
 from mesa.visualization import (
     CommandConsole,
@@ -31,6 +33,13 @@ def wolf_sheep_portrayal(agent):
             portrayal.update(("color", "tab:brown"))
         portrayal.update(("marker", "s"), ("size", 125), ("zorder", 1))
 
+    if isinstance(agent, Animal):
+        # Draw animals at their exact position in the meadow, not in the middle of
+        # their grid cell. On the plot, cell (0, 0) goes from -0.5 to 0.5.
+        grid = agent.model.grid
+        x, y = (agent.position - grid.origin) / grid.cell_size - 0.5
+        portrayal.update(("x", x), ("y", y))
+
     return portrayal
 
 
@@ -46,10 +55,10 @@ model_params = {
         "values": [True, False],
         "label": "grass regrowth enabled?",
     },
-    "grass_regrowth_time": Slider("Grass Regrowth Time", 20, 1, 50),
+    "grass_regrowth_time": Slider("Grass Regrowth Time", 30, 1, 50),
     "initial_sheep": Slider("Initial Sheep Population", 100, 10, 300),
     "sheep_reproduce": Slider("Sheep Reproduction Rate", 0.04, 0.01, 1.0, 0.01),
-    "initial_wolves": Slider("Initial Wolf Population", 10, 5, 100),
+    "initial_wolves": Slider("Initial Wolf Population", 50, 5, 100),
     "wolf_reproduce": Slider(
         "Wolf Reproduction Rate",
         0.05,
@@ -72,12 +81,28 @@ def post_process_lines(ax):
     ax.legend(loc="center left", bbox_to_anchor=(1, 0.9))
 
 
-lineplot_component = make_plot_component(
+lineplot_with_grass, _ = make_plot_component(
     {"Wolves": "tab:orange", "Sheep": "tab:cyan", "Grass": "tab:green"},
     post_process=post_process_lines,
 )
+lineplot_without_grass, _ = make_plot_component(
+    {"Wolves": "tab:orange", "Sheep": "tab:cyan"},
+    post_process=post_process_lines,
+)
 
-model = WolfSheep(scenario=WolfSheepScenario(grass=True))
+
+@solara.component
+def lineplot_component(model):
+    """Plot the measures this model collects.
+
+    The collector only has a Grass column when grass is enabled, so asking the
+    plot for it with grass off would fail.
+    """
+    plot = lineplot_with_grass if model.grass else lineplot_without_grass
+    return plot(model)
+
+
+model = WolfSheep(scenario=WolfSheepScenario(rng=42))
 renderer = SpaceRenderer(model, backend="matplotlib").setup_agents(wolf_sheep_portrayal)
 renderer.render()
 renderer.post_process = post_process_space

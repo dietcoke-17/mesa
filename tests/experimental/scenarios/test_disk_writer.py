@@ -1,5 +1,6 @@
 """Tests for DiskStreamWriter, DiskReference, and disk_writer module helpers."""
 
+import os
 import pickle
 
 import pandas as pd
@@ -15,30 +16,31 @@ from mesa.experimental.scenarios.disk_writer import (
 )
 from mesa.experimental.scenarios.store import RunId
 
-# ============================================================
-# _validate_name
-# ============================================================
-
-
-@pytest.mark.parametrize("name", ["results", "results_v2", "results-2", "a.b", "A1"])
-def test_validate_name_accepts_identifier_like_names(name):
-    """Identifier-like output names, with dot/dash allowed after the first char, pass."""
-    DiskStreamWriter._validate_name(name)  # does not raise
-
-
-@pytest.mark.parametrize("name", ["../escape", "a/b", ".hidden", "", 123])
-def test_validate_name_rejects_unsafe_names(name):
-    """Path separators, a leading dot, an empty name, and non-strings are all rejected."""
-    with pytest.raises(ValueError, match="invalid output name"):
-        DiskStreamWriter._validate_name(name)
-
 
 def test_to_reference_rejects_unsafe_output_name(tmp_path):
     """An unsafe output name in the outcome dict is rejected before anything is written."""
     writer = DiskStreamWriter(tmp_path, session="s1")
 
-    with pytest.raises(ValueError, match="invalid output name"):
+    with pytest.raises(ValueError, match="can't be the name of a dataset"):
         writer.to_reference(RunId(0, -1), {"../escape": pd.DataFrame({"x": [1]})})
+
+    assert not (tmp_path / "outputs").exists()
+
+
+def test_to_reference_rejects_output_names_differing_only_in_case(tmp_path):
+    """Two outputs differing only in case collide on Windows and macOS.
+
+    A recorder rejects such dataset names, so the writer must too, before
+    writing either of them.
+    """
+    writer = DiskStreamWriter(tmp_path, session="s1")
+    outcome = {
+        "wealth": pd.DataFrame({"v": [1.0]}),
+        "Wealth": pd.DataFrame({"v": [2.0]}),
+    }
+
+    with pytest.raises(ValueError, match="only differs in case"):
+        writer.to_reference(RunId(0, -1), outcome)
 
     assert not (tmp_path / "outputs").exists()
 
@@ -48,24 +50,12 @@ def test_to_reference_rejects_unsafe_output_name(tmp_path):
 # ============================================================
 
 
-def test_validate_schemas_rejects_scenario_id_column():
-    """A schema declaring scenario_id itself is rejected."""
-    schemas = {"results": pa.schema([pa.field("scenario_id", pa.int64())])}
-    with pytest.raises(ValueError, match="scenario_id"):
+@pytest.mark.parametrize("column", ["scenario_id", "replication_id"])
+def test_validate_schemas_rejects_reserved_columns(column):
+    """A schema can't declare the columns that Mesa adds."""
+    schemas = {"results": pa.schema([pa.field(column, pa.int64())])}
+    with pytest.raises(ValueError, match=column):
         _validate_schemas(schemas)
-
-
-def test_validate_schemas_rejects_replication_id_column():
-    """A schema declaring replication_id itself is rejected."""
-    schemas = {"results": pa.schema([pa.field("replication_id", pa.int64())])}
-    with pytest.raises(ValueError, match="replication_id"):
-        _validate_schemas(schemas)
-
-
-def test_validate_schemas_accepts_schema_without_reserved_columns():
-    """A schema declaring only the model's own outcome columns passes."""
-    schemas = {"results": pa.schema([pa.field("value", pa.float64())])}
-    _validate_schemas(schemas)  # does not raise
 
 
 def test_diskstreamwriter_init_validates_schemas(tmp_path):
@@ -213,6 +203,84 @@ def test_to_reference_is_atomic_across_outputs_on_validation_failure(tmp_path):
 
 
 # ============================================================
+# The frame's index and its own identity columns
+# ============================================================
+
+
+def test_unnamed_integer_index_is_not_written(tmp_path):
+    """An unnamed integer index is dropped whatever its values.
+
+    So a filtered frame has the same columns in every run, whether or not
+    the filter removed a row.
+    """
+    writer = DiskStreamWriter(tmp_path, session="s1")
+    frame = pd.DataFrame({"value": [1, 0, 3]})
+
+    writer.to_reference(RunId(0, -1), {"results": frame[frame.value >= 0]})
+    writer.to_reference(RunId(1, -1), {"results": frame[frame.value > 0]})
+
+    with pa.OSFile(str(writer._file_for("results")), "rb") as source:
+        table = pa.ipc.open_stream(source).read_all()
+    assert table.column_names == ["value", "scenario_id", "replication_id"]
+
+
+def test_index_written_as_columns_is_checked_against_declared_schema(tmp_path):
+    """Index levels written as columns are declared like any other column."""
+    schema = {
+        "results": pa.schema(
+            [pa.field("step", pa.int64()), pa.field("value", pa.float64())]
+        )
+    }
+    writer = DiskStreamWriter(tmp_path, session="s1", schemas=schema)
+    frame = pd.DataFrame({"step": [0, 1], "value": [1.0, 2.0]}).set_index("step")
+
+    writer.to_reference(RunId(0, -1), {"results": frame})  # does not raise
+
+
+@pytest.mark.parametrize("in_index", [False, True], ids=["column", "index"])
+@pytest.mark.parametrize("column", ["scenario_id", "replication_id"])
+def test_frame_with_identity_column_raises(tmp_path, column, in_index):
+    """A frame's own scenario_id or replication_id is rejected, not overwritten."""
+    writer = DiskStreamWriter(tmp_path, session="s1")
+    frame = pd.DataFrame({column: [99], "value": [1]})
+    if in_index:
+        frame = frame.set_index(column)
+
+    with pytest.raises(ValueError, match=column):
+        writer.to_reference(RunId(7, 2), {"results": frame})
+
+
+@pytest.mark.parametrize("schema", [None, pa.schema([("state", pa.string())])])
+def test_chunked_text_column_is_written(tmp_path, schema):
+    """A text column in several chunks, as a Recorder returns it, is written."""
+    chunks = pa.chunked_array([["susceptible"], ["infected", None]])
+    frame = pa.table({"state": chunks}).to_pandas(
+        types_mapper={pa.string(): pd.ArrowDtype(pa.string())}.get
+    )
+    writer = DiskStreamWriter(
+        tmp_path, "s1", schemas=None if schema is None else {"results": schema}
+    )
+
+    batch = writer._to_batch(RunId(0, 0), "results", frame)
+
+    assert batch.column("state").to_pylist() == ["susceptible", "infected", None]
+
+
+def test_frame_with_multiindex_columns_raises(tmp_path):
+    """Columns with several levels are rejected instead of stored unreadably."""
+    writer = DiskStreamWriter(tmp_path, session="s1")
+    agents = pd.DataFrame({"Step": [0, 0, 1, 1], "Wealth": [1, 1, 0, 2]})
+    frame = agents.groupby("Step").agg(["mean", "std"])
+
+    with pytest.raises(ValueError, match="MultiIndex columns"):
+        writer.to_reference(RunId(0, 0), {"wealth": frame})
+
+    # The flattening the error suggests can be stored
+    frame.columns = ["_".join(map(str, c)) for c in frame.columns]
+    writer.to_reference(RunId(0, 0), {"wealth": frame})
+
+
+# ============================================================
 # Session rotation
 # ============================================================
 
@@ -270,3 +338,82 @@ def test_disk_reference_is_picklable():
     restored = pickle.loads(pickle.dumps(ref))  # noqa: S301
     assert restored.run_id == RunId(1, 0)
     assert restored.payload is None
+
+
+# ============================================================
+# durability
+# ============================================================
+
+
+def test_writer_rejects_unknown_durability(tmp_path):
+    """Only 'flush' and 'fsync' are valid durability modes."""
+    with pytest.raises(ValueError, match="durability"):
+        DiskStreamWriter(tmp_path, session="s1", durability="always")
+
+
+def test_flush_durability_never_fsyncs(tmp_path, mocker):
+    """The default mode hands data to the OS and does not fsync."""
+    fsync = mocker.patch("os.fsync")
+    writer = DiskStreamWriter(tmp_path, session="s1")
+
+    writer.to_reference(RunId(0, -1), {"results": pd.DataFrame({"x": [1]})})
+
+    assert fsync.call_count == 0
+
+
+def test_fsync_durability_syncs_the_data_and_new_directory_entries(tmp_path, mocker):
+    """Fsync mode syncs the new file's directories once, and the data after every run."""
+    fsync = mocker.spy(os, "fsync")
+    writer = DiskStreamWriter(tmp_path, session="s1", durability="fsync")
+    frame = pd.DataFrame({"x": [1]})
+    directory_syncs = 0 if os.name == "nt" else 2  # outputs/results and outputs
+
+    writer.to_reference(RunId(0, -1), {"results": frame})
+    assert fsync.call_count == directory_syncs + 1
+
+    writer.to_reference(RunId(1, -1), {"results": frame})  # stream already open
+    assert fsync.call_count == directory_syncs + 2
+
+    with writer._file_for("results").open("rb") as source:
+        table = pa.ipc.open_stream(source).read_all()
+    assert table["scenario_id"].to_pylist() == [0, 1]
+
+
+def test_failed_directory_sync_leaves_no_stream_behind(tmp_path, mocker):
+    """If syncing the directories fails, the next run opens and syncs a new file."""
+    sync = mocker.patch(
+        "mesa.experimental.scenarios.disk_writer._fsync_directory",
+        side_effect=[OSError("sync failed"), None, None],
+    )
+    mocker.patch("os.fsync")
+    writer = DiskStreamWriter(tmp_path, session="s1", durability="fsync")
+    frame = pd.DataFrame({"x": [1]})
+
+    with pytest.raises(OSError, match="sync failed"):
+        writer.to_reference(RunId(0, -1), {"results": frame})
+    assert ("s1", "results") not in disk_writer._STREAMS
+
+    writer.to_reference(RunId(1, -1), {"results": frame})
+    assert sync.call_count == 3
+
+
+def test_reopened_stream_gets_a_new_file(tmp_path):
+    """A writer whose stream was closed writes on in a new file, keeping its old rows.
+
+    Two stores writing alternately in one process close each other's streams.
+    """
+    writer_a = DiskStreamWriter(tmp_path, session="sess-a")
+    writer_b = DiskStreamWriter(tmp_path, session="sess-b")
+
+    writer_a.to_reference(RunId(0, -1), {"results": pd.DataFrame({"value": [1.0]})})
+    writer_b.to_reference(RunId(0, -1), {"results": pd.DataFrame({"value": [2.0]})})
+    writer_a.to_reference(RunId(1, -1), {"results": pd.DataFrame({"value": [3.0]})})
+    disk_writer._close_all_streams()
+
+    files = sorted((tmp_path / "outputs" / "results").glob("worker-sess-a-*.arrow"))
+    assert len(files) == 2
+    values = []
+    for path in files:
+        with pa.OSFile(str(path), "rb") as source:
+            values += pa.ipc.open_stream(source).read_all()["value"].to_pylist()
+    assert sorted(values) == [1.0, 3.0]

@@ -15,16 +15,16 @@ implementation to represent neighborhoods, selections, and other cell groupings.
 
 from __future__ import annotations
 
-import itertools
+import operator
 import warnings
 from collections.abc import Callable, Iterable, Mapping
-from functools import cached_property
+from functools import cached_property, reduce
 from random import Random
 from typing import TYPE_CHECKING, TypeVar
 
 import numpy as np
 
-from mesa.agentset import _resolve_at_most
+from mesa.utils import resolve_at_most
 
 if TYPE_CHECKING:
     from mesa.discrete_space.cell import Cell
@@ -48,7 +48,10 @@ class CellCollection[T: Cell]:
         passing a random number generator. In most cases, this will be the seeded random number
         generator in the model. So, you would do `random=self.random` in a `Model` or `Agent` instance.
 
-
+        Random operations, such as selecting a random cell or agent, use the
+        generator stored in ``random`` and advance its state. If this generator
+        is shared with ``model.random``, these operations can affect later random
+        choices in the model, even when used only for inspection or visualization.
     """
 
     def __init__(
@@ -67,11 +70,6 @@ class CellCollection[T: Cell]:
         else:
             self._cells = {cell: cell._agents for cell in cells}
 
-        # Get capacity from first cell if collection is not empty
-        self._capacity: int | None = (
-            next(iter(self._cells.keys())).capacity if self._cells else None
-        )
-
         if random is None:
             warnings.warn(
                 "Random number generator not specified, this can make models non-reproducible. Please pass a random number generator explicitly",
@@ -81,18 +79,20 @@ class CellCollection[T: Cell]:
             random = Random()
         self.random = random
 
-    def __iter__(self):  # noqa
+    def __iter__(self):
+        """Iterate over the cells in this collection."""
         return iter(self._cells)
 
     def __getitem__(self, key: T) -> list[CellAgent]:
         """Return a shallow copy of the agents associated with a cell."""
         return self._cells[key].copy()
 
-    # @cached_property
-    def __len__(self) -> int:  # noqa
+    def __len__(self) -> int:
+        """Return the number of cells in this collection."""
         return len(self._cells)
 
-    def __repr__(self):  # noqa
+    def __repr__(self):
+        """Return a string representation of this collection."""
         return f"CellCollection({self._cells})"
 
     @cached_property
@@ -101,8 +101,15 @@ class CellCollection[T: Cell]:
         return tuple(self._cells)
 
     @property
-    def agents(self) -> Iterable[CellAgent]:  # noqa
-        return itertools.chain.from_iterable(self._cells.values())
+    def agents(self) -> list[CellAgent]:
+        """The agents in the cells of this collection, as a new list.
+
+        It is a snapshot, so agents that move while you loop over it are still
+        each visited once.
+        """
+        # Extending one new list is faster than iterating a chain of the live
+        # lists, and leaves the cells' own lists untouched.
+        return reduce(operator.iadd, self._cells.values(), [])
 
     def select_random_cell(self, default=RAISES) -> T | None:
         """Select a random cell from the collection.
@@ -137,7 +144,7 @@ class CellCollection[T: Cell]:
         Raises:
             LookupError: If collection is empty and no default is provided.
         """
-        agents = list(self.agents)
+        agents = self.agents
 
         if not agents:
             if default is RAISES:
@@ -170,15 +177,18 @@ class CellCollection[T: Cell]:
         if filter_func is None and at_most == float("inf"):
             return self
 
-        at_most = _resolve_at_most(at_most, len(self))
+        at_most = resolve_at_most(at_most, len(self))
 
         def cell_generator(filter_func, at_most):
             count = 0
-            for cell in self:
+            for cell, agents in self._cells.items():
                 if count >= at_most:
                     break
-                if not filter_func or filter_func(cell):
-                    yield cell
+                if filter_func is None or filter_func(cell):
+                    yield cell, agents
                     count += 1
 
-        return CellCollection(cell_generator(filter_func, at_most), random=self.random)
+        return CellCollection(
+            dict(cell_generator(filter_func, at_most)),
+            random=self.random,
+        )

@@ -5,12 +5,6 @@ A Mesa implementation of Craig Reynolds's Boids flocker model.
 Uses numpy arrays to represent vectors.
 """
 
-import os
-import sys
-
-sys.path.insert(0, os.path.abspath("../../../.."))
-
-
 import numpy as np
 
 from mesa import Model
@@ -57,10 +51,6 @@ class BoidFlockers(Model):
         """
         super().__init__(scenario=scenario)
 
-        self.agent_angles = np.zeros(
-            scenario.population_size
-        )  # holds the angle representing the direction of all agents at a given step
-
         # Set up the space
         self.space = ContinuousSpace(
             [[0, scenario.width], [0, scenario.height]],
@@ -74,6 +64,8 @@ class BoidFlockers(Model):
             self.rng.random(size=(scenario.population_size, 2)) * self.space.size
         )
         directions = self.rng.uniform(-1, 1, size=(scenario.population_size, 2))
+        directions[~directions.any(axis=1)] = (1, 0)
+        directions /= np.linalg.norm(directions, axis=1, keepdims=True)
         Boid.create_agents(
             self,
             scenario.population_size,
@@ -87,6 +79,8 @@ class BoidFlockers(Model):
             vision=scenario.vision,
             separation=scenario.separation,
         )
+
+        self.calculate_angles()
 
         # For tracking statistics
         self.average_heading = None

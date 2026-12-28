@@ -43,10 +43,9 @@ class MultiLevelAllianceModel(mesa.Model):
         position = self.rng.normal(scenario.mean, scenario.std_dev, scenario.n)
         position = np.clip(position, 0, 1)
         AllianceAgent.create_agents(self, scenario.n, power, position)
-        agent_ids = [
-            (agent.unique_id, {"size": 300, "level": 0}) for agent in self.agents
-        ]
-        self.network.add_nodes_from(agent_ids)
+        self.network.add_nodes_from(
+            (agent.unique_id, {"level": 0}) for agent in self.agents
+        )
 
     def add_link(self, meta_agent, agents):
         """
@@ -104,43 +103,23 @@ class MultiLevelAllianceModel(mesa.Model):
         # Determine best option for EACH agent
         for group, value in combinations:
             agent_ids = sorted(a.unique_id for a in group)
-            # Deal with all possibilities
-            if (
-                agent_ids[0] not in best and agent_ids[1] not in best
-            ):  # if neither in add both
-                best[agent_ids[0]] = [group, value, agent_ids]
-                best[agent_ids[1]] = [group, value, agent_ids]
-            elif (
-                agent_ids[0] in best and agent_ids[1] in best
-            ):  # if both in, see if both would be trading up
-                if (
-                    value[0] > best[agent_ids[0]][1][0]
-                    and value[0] > best[agent_ids[1]][1][0]
-                ):
-                    # Remove the old alliances
-                    del best[best[agent_ids[0]][2][1]]
-                    del best[best[agent_ids[1]][2][0]]
-                    # Add the new alliance
-                    best[agent_ids[0]] = [group, value, agent_ids]
-                    best[agent_ids[1]] = [group, value, agent_ids]
-            elif (
-                agent_ids[0] in best
-            ):  # if only agent_ids[0] in, see if it would be trading up
-                if value[0] > best[agent_ids[0]][1][0]:
-                    # Remove the old alliance for agent_ids[0]
-                    del best[best[agent_ids[0]][2][1]]
-                    # Add the new alliance
-                    best[agent_ids[0]] = [group, value, agent_ids]
-                    best[agent_ids[1]] = [group, value, agent_ids]
-            elif (
-                agent_ids[1] in best
-            ):  # if only agent_ids[1] in, see if it would be trading up
-                if value[0] > best[agent_ids[1]][1][0]:
-                    # Remove the old alliance for agent_ids[1]
-                    del best[best[agent_ids[1]][2][0]]
-                    # Add the new alliance
-                    best[agent_ids[0]] = [group, value, agent_ids]
-                    best[agent_ids[1]] = [group, value, agent_ids]
+            entry_a = best.get(agent_ids[0])
+            entry_b = best.get(agent_ids[1])
+            if entry_a is not None and value[0] <= entry_a[1][0]:
+                continue
+            if entry_b is not None and value[0] <= entry_b[1][0]:
+                continue
+
+            # Remove the old partners of any dissolved alliances before reassigning
+            for aid, entry in ((agent_ids[0], entry_a), (agent_ids[1], entry_b)):
+                if entry is not None:
+                    for old_id in entry[2]:
+                        if old_id != aid:
+                            best.pop(old_id, None)
+
+            new_entry = [group, value, agent_ids]
+            best[agent_ids[0]] = new_entry
+            best[agent_ids[1]] = new_entry
 
         # Create a unique dictionary of the best combinations
         unique_combinations = {}
@@ -192,9 +171,5 @@ class MultiLevelAllianceModel(mesa.Model):
 
                     # Update the network if a new meta agent instance created
                     if meta:
-                        self.network.add_node(
-                            meta.unique_id,
-                            size=(meta.level + 1) * 300,
-                            level=meta.level,
-                        )
+                        self.network.add_node(meta.unique_id, level=meta.level)
                         self.add_link(meta, alliance_members)
